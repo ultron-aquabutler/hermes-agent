@@ -2657,19 +2657,87 @@ class ContextCompressor(
     # cheaper brake.
     _MIN_COMPACTION_INTERVAL_SECONDS = 120.0
 
+    # The floor is a CADENCE damper, not a veto. A compaction that is already
+    # overdue must not be blocked by a floor that exists to stop a SECOND
+    # compaction from arriving too soon.
+    #
+    # On 2026-11-27 the live Vision session proved the failure mode this
+    # guards against: ``compression.min_interval_seconds: 600`` was set on that
+    # profile to damp a 4.2-minute compaction cadence, but the floor is
+    # enforced by REFUSING to compact. A refused compaction means the context
+    # keeps growing, so the floor did the opposite of its job -- the transcript
+    # ran 96K -> 237K -> 380K chars, past the 120K trigger, while the floor
+    # silently held every attempt off. The user saw a "may stop responding"
+    # banner naming the floor (``min_interval:271``).
+    #
+    # The fix is to make the effective floor a function of how overdue the
+    # compaction is. Just over the trigger, the full floor applies. Further
+    # over, the floor shrinks. Far enough over, it is gone. The floor still
+    # damps the cadence of a session that is merely a bit over the line, which
+    # is the case it was designed for; it can no longer starve a session that
+    # is running away.
+    #
+    # The multiples are deliberately generous, and the FIRST step is at 1.0x --
+    # the trigger point itself. The live failure proved that starting the
+    # relaxation later is the same bug in a new place: with the first step at
+    # 1.5x, a transcript sitting at 1.25x the trigger still got the full
+    # 600s floor, which is precisely the window the starvation happened in.
+    # The transcript only reached 1.5x after it had already ballooned to
+    # 599,961 tokens -- five times the trigger.
+    #
+    # The provider's real prompt count runs above the rough estimate, so a
+    # transcript that reads as barely over the line can genuinely be well past
+    # it. The relaxation therefore starts AT the line and grows from there.
+    _OVERDUE_RELAX_MULTIPLES = (
+        (1.0, 0.5),    # at the trigger -> half the floor
+        (1.5, 0.25),   # 1.5x -> a quarter of the floor
+        (2.0, 0.0),    # 2x -> no floor at all
+    )
+
+    # The multiple at which the floor is fully relaxed. Kept as a class
+    # constant so the test can assert against the same number the code uses.
+    _OVERDUE_FULL_RELAX_MULTIPLE = 2.0
+
+    def _overdue_relaxation_factor(self) -> float:
+        """How much of the configured floor still applies, given how overdue we are.
+
+        Returns ``1.0`` when the transcript is at or below the trigger (the
+        full floor applies), and ``0.0`` once the transcript is at least
+        ``_OVERDUE_FULL_RELAX_MULTIPLE`` times the threshold (no floor applies).
+
+        Unknown prompt size means no evidence of overdue, so the full floor
+        applies.
+        """
+        threshold = getattr(self, "threshold_tokens", 0) or 0
+        tokens = getattr(self, "last_prompt_tokens", 0) or 0
+        if threshold <= 0 or tokens <= 0:
+            return 1.0
+        try:
+            over = float(tokens) / float(threshold)
+        except (TypeError, ValueError, ZeroDivisionError):
+            return 1.0
+        factor = 1.0
+        for multiple, share in self._OVERDUE_RELAX_MULTIPLES:
+            if over >= multiple:
+                factor = share
+        return factor
+
     def _effective_min_interval_seconds(self) -> float:
         """The wall-clock floor between two automatic compactions, in seconds.
 
         ``compression.min_interval_seconds`` when the profile sets it, else the
-        class default. 0 means "no floor" — compact as soon as the trigger fires.
+        class default, scaled down by how overdue the transcript is -- see
+        :meth:`_overdue_relaxation_factor`. 0 means "no floor" — compact as
+        soon as the trigger fires.
         """
         floor = getattr(self, "_min_interval_seconds", None)
         if floor is None:
             floor = self._MIN_COMPACTION_INTERVAL_SECONDS
         try:
-            return max(0.0, float(floor))
+            floor = max(0.0, float(floor))
         except (TypeError, ValueError):
-            return self._MIN_COMPACTION_INTERVAL_SECONDS
+            floor = self._MIN_COMPACTION_INTERVAL_SECONDS
+        return floor * self._overdue_relaxation_factor()
 
     def _compression_interval_elapsed(self) -> bool:
         """Whether enough wall-clock time has passed since the last completed compaction."""
