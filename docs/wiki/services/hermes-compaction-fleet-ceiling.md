@@ -11,6 +11,11 @@ The ceiling bounds *when compaction fires*. The guard bounds *one route's lifeti
 compaction alone cannot help — a transcript that stays large is re-read from the prompt cache on
 every single call, no matter how often you compact it.
 
+A third layer, the **compaction floor** (`compression.min_interval_seconds`), bounds *how often*
+compaction may fire. It was added 2026-11-27 and is described in
+[Compaction floor](#compaction-floor-the-cadence-damper) below — because on 2026-11-27 the floor
+turned out to be a **veto**, and it starved a live session of compaction for over an hour.
+
 Written 2026-11-16, landed 2026-11-23 (Hermes commits `3a799be276` — the port —
 `0b668a5881` and `ffe089f6a7` — the threshold-cap test alignments —
 `23c7357482`, `b11bfe6b21` and `c24f5fca6a` — the docs — on `canonical-deploy-live`, kanban
@@ -23,6 +28,14 @@ canonical published page and carries the same content.
 > `agent/compression_fleet_ceiling.py` or `gateway/runaway_session_guard.py`. A gateway restart
 > requires Bryan's explicit approval and must not be performed from inside the gateway's own
 > process tree.
+>
+> **Status note (2026-11-27).** The compaction-floor relaxation
+> (`ContextCompressor._overdue_relaxation_factor`) is committed on `canonical-deploy-live` as
+> `6e3f93d7ea`, and the root profile config was reverted from `min_interval_seconds: 600` to
+> `120` in the same change. **Both need a gateway restart to take effect** — the floor is read at
+> agent init, and the running process (PID 3975022, started 2026-11-27 05:21:15Z) predates the
+> commit (2026-11-27T18:03:00Z). Until that restart, the live gateway still enforces the old
+> flat-600s floor. See [Compaction floor](#compaction-floor-the-cadence-damper).
 >
 > **The config value and the effective trigger are not the same thing.** All 8 profile homes
 > carry `compression.threshold_tokens: 300000` — a temporary fleet-wide mitigation written
@@ -275,6 +288,105 @@ Check that the config keys are reaching it. The guard reads `hermes_cli/config.p
 deliberately does NOT merge `DEFAULT_CONFIG` — it would report every unset `runaway_*` key as
 absent). A `runaway_*` key set to `0` disables that half of the rule.
 
+## Compaction floor: the cadence damper
+
+`compression.min_interval_seconds` sets the minimum wall-clock gap between two automatic
+compactions. It exists to damp a **cadence** — a session that compacts every 90 seconds burns
+aux-summary calls for no benefit.
+
+**The danger: the floor is enforced by REFUSING to compact.** A floor that binds while the
+transcript is already over the trigger does not slow compaction down — it *starves* it, and the
+context keeps growing. Starvation produces exactly the runaway the floor was meant to prevent.
+
+### The 2026-11-27 live failure
+
+Vision's session `20261127_144031_f11bb61e`, with `compression.min_interval_seconds: 600` on the
+root profile config:
+
+| Time | Event | Tokens |
+|---|---|---|
+| 14:44:51 | compression 1 start (32 msgs) | ~120,026 |
+| 14:46:00 | compression 1 done (17 msgs) | ~65,264 |
+| 14:56:47 | compression 2 start (60 msgs) | ~185,765 |
+| 14:58:36 | compression 2 done (16 msgs) | ~96,398 |
+| **14:58:36 → 16:12:02** | **NO compaction — 4,006 seconds** | **grew to ~380K chars** |
+| 16:07:03 | the turn finally answered (5,143.5s, 68 api_calls) | |
+| 17:09:20 | next turn compacted | **~599,961 (5× the trigger)** |
+
+The published summary chain inflated alongside it: **29,217 → 37,368 → 47,564** chars, ~30% per
+compaction. The user saw a "may stop responding" banner naming the floor —
+`min_interval:271`. That number is the **seconds remaining** on the floor, not minutes.
+
+### The fix: scale the floor by how overdue the transcript is
+
+`ContextCompressor._overdue_relaxation_factor()` multiplies the configured floor by a factor
+derived from how far past the trigger the transcript is:
+
+| Transcript size | Effective floor (configured 600s) |
+|---|---|
+| at the trigger (1.0×) | 300s (half) |
+| 1.5× the trigger | 150s (a quarter) |
+| 2.0× the trigger | **0s (no floor)** |
+
+The **first step is at the trigger, not above it**. An earlier draft put the first step at 1.5×,
+which left a transcript sitting at 1.25× the trigger on the full 600s floor — precisely the
+window the starvation happened in. The transcript only reached 1.5× after it had already
+ballooned to 599,961 tokens. Starting the relaxation later is the same bug in a new place.
+
+With no measured prompt size the factor is 1.0 — no evidence of overdue means the full floor
+applies. The relaxation only ever loosens the **floor**; it never lowers the **trigger**, so it
+cannot manufacture a compaction below the threshold.
+
+The summary-dominance brake is untouched: relaxing the floor does not weaken it, and an overdue
+transcript that is 70% summary is still refused.
+
+### Configuration
+
+```yaml
+compression:
+  min_interval_seconds: 120   # the floor; 0 = compact as soon as the trigger fires
+```
+
+The root profile config was reverted from `600` to `120` on 2026-11-27 — the same value every
+other profile already uses. The value is read at agent init, so a change takes effect on the next
+gateway restart.
+
+### Operation
+
+```bash
+# the configured value
+hermes --profile default config get compression.min_interval_seconds
+```
+
+```python
+from agent.context_compressor import ContextCompressor
+c = ContextCompressor(model="MiniMax-M3", min_interval_seconds=600)
+c.last_prompt_tokens = int(c.threshold_tokens * 1.25)
+c._effective_min_interval_seconds()      # -> 300.0
+c._effective_min_interval_seconds()      # at 2.0x -> 0.0
+```
+
+### Troubleshooting
+
+**A session is huge and no compaction is happening.** Check whether the floor is binding:
+
+```sql
+SELECT COUNT(*) rows, COALESCE(SUM(LENGTH(content)),0) chars FROM messages
+WHERE session_id = '<id>' AND active = 1;
+```
+
+If the live transcript is over the trigger and the last compaction was more than
+`min_interval_seconds` ago *and* no compaction has fired, the floor was refusing. With the
+relaxation in place that can only happen within one relaxed-floor window, which shrinks
+geometrically as the transcript grows.
+
+**"compression is currently blocked (min_interval:N)" in a user banner.** N is the **seconds
+remaining** on the floor. It is not a count of compactions and not minutes.
+
+**I want compaction to fire as soon as the trigger does.** Set `min_interval_seconds: 0`. The
+relaxation never re-imposes a floor that was explicitly disabled — it only scales the floor that
+is actually configured.
+
 ## Dependencies
 
 - `agent/compression_fleet_ceiling.py` — the ceiling constant and helpers (no external deps)
@@ -286,6 +398,10 @@ absent). A `runaway_*` key set to `0` disables that half of the rule.
 - `hermes_state.py::_read_ctx` — the DB read path the guard uses (a `@contextmanager` yielding a
   connection)
 - `hermes_cli/config.py::load_config` — the config reader the guard uses
+- `agent/context_compressor.py::_effective_min_interval_seconds` — where the floor binds
+- `agent/context_compressor.py::_overdue_relaxation_factor` — the overdue scaling
+- `hermes_cli/config_defaults.py::DEFAULT_CONFIG["compression"]["min_interval_seconds"]` — the
+  120s default floor
 
 ## Measured effect
 
@@ -359,6 +475,10 @@ baseline and at HEAD alike. Treat the full-sweep count (3) as the canonical numb
 
 - `docs/wiki/services/hermes-compaction-loop-detector.md` — the usage-independent loop detector
   and bounded compaction cadence (shipped separately, commit `fde366b5df`)
+- `docs/wiki/services/hermes-compaction-summary-original-results.md` — the summary-of-originals
+  fix that bounds what a compaction carries forward
+- `docs/wiki/services/hermes-no-answer-tool-call-budget.md` — the per-turn tool-call budget that
+  bounds a turn that never answers (a different budget from the compaction floor)
 - `Homelab/50-Agent-Memory/Shared/2026-11-16-compression-cap-all-homes.md` — the config cap proof
   across all 8 homes (Vision)
 - `Homelab/50-Agent-Memory/Shared/2026-11-16-fleet-memory-hygiene-and-honcho-obsidian-routing.md`
