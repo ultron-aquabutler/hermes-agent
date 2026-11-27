@@ -29,13 +29,27 @@ canonical published page and carries the same content.
 > requires Bryan's explicit approval and must not be performed from inside the gateway's own
 > process tree.
 >
-> **Status note (2026-11-27).** The compaction-floor relaxation
+> **Status note (2026-11-27) — DEPLOYED.** The compaction-floor relaxation
 > (`ContextCompressor._overdue_relaxation_factor`) is committed on `canonical-deploy-live` as
-> `6e3f93d7ea`, and the root profile config was reverted from `min_interval_seconds: 600` to
-> `120` in the same change. **Both need a gateway restart to take effect** — the floor is read at
-> agent init, and the running process (PID 3975022, started 2026-11-27 05:21:15Z) predates the
-> commit (2026-11-27T18:03:00Z). Until that restart, the live gateway still enforces the old
-> flat-600s floor. See [Compaction floor](#compaction-floor-the-cadence-damper).
+> `6e3f93d7ea` (docs `ec9cae0baf`), and the root profile config was reverted from
+> `min_interval_seconds: 600` to `120`. **Both are live** — the gateway was restarted at
+> 2026-11-27 19:37:46Z (PID 2035939), which postdates the commit, so the running process
+> holds the new code and read the new config value at init.
+>
+> Two independent confirmations that the fix is live and working:
+>
+> 1. A compaction fired at **19:45:57** on a transcript at ~521,021 tokens and **ran to
+>    completion** (done 19:48:50, 102 → 10 messages, ~87,763 tokens). Under the old flat-600s
+>    floor a transcript at 4.3x the trigger would have been held off.
+> 2. The **runaway guard fired at 19:54:46** — the summary-dominance brake from the earlier
+>    fix (`eec92f20b4`) tripped on live production data: *"compaction summary occupies 69.3%
+>    of the live transcript (limit 50.0%) — rotating to a fresh session"*. That brake had
+>    never fired in production before.
+>
+> The live summary chain is 29,217 → 37,368 → 47,564 → 48,216 chars. The last link is under
+> the 50,000-char published-summary cap, but at 69.3% of a small live transcript it still
+> tripped the dominance brake — which is the brake doing its job on the ratio rather than the
+> absolute size.
 >
 > **The config value and the effective trigger are not the same thing.** All 8 profile homes
 > carry `compression.threshold_tokens: 300000` — a temporary fleet-wide mitigation written
