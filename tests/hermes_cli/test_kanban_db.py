@@ -202,6 +202,221 @@ def test_schedule_task_parks_time_delay_without_dispatching(kanban_home):
         assert any(e.kind == "scheduled" and e.payload == {"reason": "run next week"} for e in events)
 
 
+# ---------------------------------------------------------------------------
+# Scheduled wake path — SCHEDULED_UNTIL auto-promotion
+# (t_e9e31d10; originally t_76ca260a / e4a66227a2, lost in merge 9751b155f6)
+# ---------------------------------------------------------------------------
+
+
+def _schedule_with_marker(conn, title: str, until: str, *, assignee: str = "ops") -> str:
+    """Create a task and park it in ``scheduled`` with a ``SCHEDULED_UNTIL`` marker."""
+    t = kb.create_task(conn, title=title, assignee=assignee)
+    assert kb.schedule_task(conn, t, reason=f"SCHEDULED_UNTIL={until}") is True
+    return t
+
+
+def test_scheduled_with_past_marker_is_promoted_to_ready(kanban_home):
+    """A marker in the past wakes the card — the whole point of the wake path."""
+    now = int(time.time())
+    with kbc.connect() as conn:
+        t = _schedule_with_marker(conn, "past marker", "2020-01-01T00:00:00Z")
+
+        result = kb.promote_expired_scheduled(conn, now=now)
+
+        assert result["promoted"] == 1
+        assert kb.get_task(conn, t).status == "ready"
+        assert any(e.kind == "scheduled_promoted" for e in kb.list_events(conn, t))
+
+
+def test_scheduled_with_future_marker_is_not_promoted(kanban_home):
+    """A marker in the future leaves the card parked."""
+    now = int(time.time())
+    future = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 3600))
+    with kbc.connect() as conn:
+        t = _schedule_with_marker(conn, "future marker", future)
+
+        result = kb.promote_expired_scheduled(conn, now=now)
+
+        assert result["promoted"] == 0
+        assert kb.get_task(conn, t).status == "scheduled"
+        assert not any(e.kind == "scheduled_promoted" for e in kb.list_events(conn, t))
+
+
+def test_scheduled_with_open_parent_lands_in_todo_not_ready(kanban_home):
+    """Parent re-gate: an open parent keeps the woken card in ``todo``."""
+    now = int(time.time())
+    with kbc.connect() as conn:
+        parent = kb.create_task(conn, title="parent", assignee="ops")
+        child = kb.create_task(conn, title="child", assignee="ops", parents=[parent])
+        # The parent is still open (not done), so the child must not land ready.
+        assert kb.schedule_task(conn, child, reason="SCHEDULED_UNTIL=2020-01-01T00:00:00Z") is True
+
+        result = kb.promote_expired_scheduled(conn, now=now)
+
+        assert result["promoted"] == 1
+        assert kb.get_task(conn, child).status == "todo"
+        # Parent is untouched by the sweep.
+        assert kb.get_task(conn, parent).status == "ready"
+
+
+def test_scheduled_with_terminal_parent_lands_in_ready(kanban_home):
+    """Once every parent is terminal the woken card lands in ``ready``."""
+    now = int(time.time())
+    with kbc.connect() as conn:
+        parent = kb.create_task(conn, title="parent", assignee="ops")
+        child = kb.create_task(conn, title="child", assignee="ops", parents=[parent])
+        kb.complete_task(conn, parent, summary="done")
+        kb.schedule_task(conn, child, reason="SCHEDULED_UNTIL=2020-01-01T00:00:00Z")
+
+        result = kb.promote_expired_scheduled(conn, now=now)
+
+        assert result["promoted"] == 1
+        assert kb.get_task(conn, child).status == "ready"
+
+
+def test_scheduled_without_marker_is_not_promoted(kanban_home):
+    """No marker = a purely manual schedule; the sweep must not touch it."""
+    now = int(time.time())
+    with kbc.connect() as conn:
+        t = kb.create_task(conn, title="manual", assignee="ops")
+        kb.schedule_task(conn, t, reason="run next week")
+
+        result = kb.promote_expired_scheduled(conn, now=now)
+
+        assert result["promoted"] == 0
+        assert kb.get_task(conn, t).status == "scheduled"
+
+
+def test_scheduled_malformed_marker_is_not_promoted(kanban_home):
+    """A naive / malformed timestamp is operator error — refuse to guess."""
+    now = int(time.time())
+    with kbc.connect() as conn:
+        t = _schedule_with_marker(conn, "naive marker", "2020-01-01T00:00:00")
+
+        result = kb.promote_expired_scheduled(conn, now=now)
+
+        assert result["promoted"] == 0
+        assert kb.get_task(conn, t).status == "scheduled"
+
+
+def test_scheduled_sibling_marker_name_does_not_false_match(kanban_home):
+    """``SCHEDULED_UNTIL_FOO=...`` must not fire the wake path."""
+    now = int(time.time())
+    with kbc.connect() as conn:
+        t = kb.create_task(conn, title="sibling marker", assignee="ops")
+        kb.schedule_task(conn, t, reason="SCHEDULED_UNTIL_FOO=2020-01-01T00:00:00Z")
+
+        result = kb.promote_expired_scheduled(conn, now=now)
+
+        assert result["promoted"] == 0
+        assert kb.get_task(conn, t).status == "scheduled"
+
+
+def test_scheduled_promotion_is_idempotent(kanban_home):
+    """A second sweep over the same card promotes nothing more."""
+    now = int(time.time())
+    with kbc.connect() as conn:
+        t = _schedule_with_marker(conn, "idempotent", "2020-01-01T00:00:00Z")
+
+        first = kb.promote_expired_scheduled(conn, now=now)
+        second = kb.promote_expired_scheduled(conn, now=now)
+
+        assert first["promoted"] == 1
+        assert second["promoted"] == 0
+        assert kb.get_task(conn, t).status == "ready"
+        assert sum(1 for e in kb.list_events(conn, t) if e.kind == "scheduled_promoted") == 1
+
+
+def test_scheduled_with_resume_precondition_is_deferred_not_promoted(kanban_home):
+    """A reason carrying an explicit resume precondition is deferred to a human.
+
+    The marker says WHEN; the clause says WHAT. Waking on the marker alone
+    re-runs the exact failure the park was written to stop (the live TOKEN
+    BURN containment parks t_045c7cee / t_380891bd / t_8910ef7b).
+    """
+    now = int(time.time())
+    reason = (
+        "TOKEN BURN containment: card parked to stop MiniMax spend. "
+        "SCHEDULED_UNTIL=2020-01-01T00:00:00Z. Resume only after: "
+        "(1) sibling PHASE cards are linked, (2) compaction-loop guard is live, "
+        "(3) worker has a bounded iteration budget."
+    )
+    with kbc.connect() as conn:
+        t = kb.create_task(conn, title="burn containment", assignee="ops")
+        kb.schedule_task(conn, t, reason=reason)
+
+        result = kb.promote_expired_scheduled(conn, now=now)
+
+        assert result["promoted"] == 0
+        assert result["deferred"] == [t]
+        assert kb.get_task(conn, t).status == "scheduled"
+        assert any(e.kind == "scheduled_promotion_deferred" for e in kb.list_events(conn, t))
+
+
+def test_scheduled_deferral_event_is_written_once_not_every_tick(kanban_home):
+    """The sweep runs every dispatcher tick — the deferral event must not spam.
+
+    A card that stays parked (deferred for a human) would otherwise grow one
+    ``scheduled_promotion_deferred`` row per tick, forever.
+    """
+    now = int(time.time())
+    reason = "SCHEDULED_UNTIL=2020-01-01T00:00:00Z. Resume only after: (1) guard is live."
+    with kbc.connect() as conn:
+        t = kb.create_task(conn, title="deferred", assignee="ops")
+        kb.schedule_task(conn, t, reason=reason)
+
+        first = kb.promote_expired_scheduled(conn, now=now)
+        second = kb.promote_expired_scheduled(conn, now=now)
+
+        assert first["deferred"] == [t]
+        assert second["deferred"] == [t]
+        assert sum(
+            1 for e in kb.list_events(conn, t) if e.kind == "scheduled_promotion_deferred"
+        ) == 1
+        assert kb.get_task(conn, t).status == "scheduled"
+
+
+def test_scheduled_archived_card_is_never_promoted(kanban_home):
+    """Archived cards are a distinct status — the scan cannot reach them."""
+    now = int(time.time())
+    with kbc.connect() as conn:
+        t = _schedule_with_marker(conn, "archived", "2020-01-01T00:00:00Z")
+        kb.archive_task(conn, t)
+
+        result = kb.promote_expired_scheduled(conn, now=now)
+
+        assert result["promoted"] == 0
+        assert kb.get_task(conn, t).status == "archived"
+
+
+def test_dispatch_once_promotes_expired_scheduled_card(kanban_home):
+    """End-to-end: the dispatcher TICK is the caller — the function must be wired.
+
+    Without this the wake path is the same orphan the card was filed about.
+    """
+    now = int(time.time())
+    with kbc.connect() as conn:
+        t = _schedule_with_marker(conn, "dispatch tick", "2020-01-01T00:00:00Z")
+
+        result = kbd.dispatch_once(conn, max_spawn=0)
+
+        assert result.scheduled_promoted == 1
+        assert kb.get_task(conn, t).status in ("ready", "todo")
+
+
+def test_dispatch_once_leaves_future_scheduled_card_parked(kanban_home):
+    """The tick must not wake a card whose marker has not elapsed."""
+    now = int(time.time())
+    future = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 3600))
+    with kbc.connect() as conn:
+        t = _schedule_with_marker(conn, "dispatch tick future", future)
+
+        result = kbd.dispatch_once(conn, max_spawn=0)
+
+        assert result.scheduled_promoted == 0
+        assert kb.get_task(conn, t).status == "scheduled"
+
+
 
 
 

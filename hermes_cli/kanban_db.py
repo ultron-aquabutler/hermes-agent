@@ -2166,6 +2166,172 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
     return promoted
 
 
+# --- Scheduled wake path (SCHEDULED_UNTIL) ---
+
+# Regex for the ``SCHEDULED_UNTIL=<ISO8601>`` marker in the ``reason`` text
+# recorded on a ``scheduled`` task_event. The leading ``(?<![A-Z_])`` lookbehind
+# prevents partial matches like ``SCHEDULED_UNTIL_FOO=...`` from firing (a
+# sibling marker name a future spec might add); the trailing timezone group
+# accepts ``Z``, ``+HH:MM``, or fractional seconds.
+_SCHEDULED_UNTIL_RE = re.compile(
+    r"(?<![A-Z_])SCHEDULED_UNTIL=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))"
+)
+
+# A marker alone says WHEN to wake. A reason that ALSO carries an explicit
+# precondition clause says WHAT must be true first. Operators park cards with
+# both ("SCHEDULED_UNTIL=... Resume only after: (1) ... (2) ...") to stop a
+# known-failure loop from re-firing the instant the timer elapses — the live
+# TOKEN BURN containment parks (t_045c7cee, t_380891bd, t_8910ef7b) are the
+# worked example. Waking those on the marker alone re-runs the exact burn the
+# park was written to stop, so the sweep defers them for a human instead.
+_SCHEDULED_PRECONDITION_RE = re.compile(
+    r"(?i)\b(?:resume\s+only\s+after|do\s+not\s+resume\s+until|"
+    r"resume\s+only\s+once|precondition(?:s)?\s*:)\b"
+)
+
+
+def _parse_scheduled_until(reason: Optional[str]) -> Optional[int]:
+    """Extract the ``SCHEDULED_UNTIL=<ISO8601>`` marker from a schedule reason.
+
+    Returns the absolute UTC epoch seconds for the marker, or ``None`` if the
+    reason is missing, the marker is absent, or the timestamp is unparseable.
+    The reason text is treated as a marker-only convention; unknown formats are
+    silently dropped (no parser fires when the timer contract is broken, so an
+    operator typo doesn't cascade into auto-promote failures).
+    """
+    if not reason:
+        return None
+    match = _SCHEDULED_UNTIL_RE.search(reason)
+    if match is None:
+        return None
+    raw = match.group(1)
+    # ``datetime.fromisoformat`` accepts the ``Z`` suffix only on Python 3.11+,
+    # so swap it for an explicit UTC offset to keep the parser hermetic across
+    # Python versions. The regex already pins the trailing ``Z`` or
+    # ``+HH:MM`` / ``+HHMM`` form so this branch only runs when needed.
+    iso = raw.replace("Z", "+00:00") if raw.endswith("Z") else raw
+    try:
+        from datetime import datetime
+        parsed = datetime.fromisoformat(iso)
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        # Naive timestamps in free text are ambiguous (UTC vs local);
+        # refuse to guess. The kernel contract is "ISO 8601 with offset" — a
+        # bare ``2026-01-01T00:00:00`` without ``Z`` is operator error.
+        return None
+    return int(parsed.timestamp())
+
+
+def _scheduled_has_precondition(reason: Optional[str]) -> bool:
+    """True when the schedule reason carries an explicit resume precondition.
+
+    See :data:`_SCHEDULED_PRECONDITION_RE` for why a precondition defeats a
+    bare marker. The clause is prose, so it cannot be machine-verified — the
+    sweep therefore DEFERS the card to a human rather than guessing that the
+    clause was satisfied.
+    """
+    if not reason:
+        return False
+    return bool(_SCHEDULED_PRECONDITION_RE.search(reason))
+
+
+def promote_expired_scheduled(
+    conn: sqlite3.Connection, *, now: Optional[int] = None,
+) -> dict[str, Any]:
+    """Auto-promote ``scheduled`` tasks whose ``SCHEDULED_UNTIL`` has elapsed.
+
+    ``recompute_ready`` only walks ``('todo', 'blocked')``, so a task parked in
+    ``scheduled`` (e.g. by a soak/heartbeat cron parking a hand-off until a
+    verification timestamp) sits there indefinitely until a human runs
+    ``hermes kanban unblock``. This closes the loop for the documented
+    ``SCHEDULED_UNTIL=<ISO8601>`` marker on the schedule reason (see
+    ``kanban_tools_schemas.KANBAN_SCHEDULE_SCHEMA``).
+
+    For every task with ``status='scheduled'``:
+
+    1. Find the most recent ``scheduled`` event and parse the reason text.
+    2. If the marker is absent or unparseable, leave the task parked — the
+       schedule was deliberate and the operator decides when to ``unblock``.
+    3. If the reason carries an explicit resume precondition, leave the task
+       parked and report it as ``deferred`` — the marker says WHEN but the
+       clause says WHAT, and the clause is prose a machine cannot verify.
+    4. If the marker is in the future (``> now``), leave it parked.
+    5. Otherwise call :func:`unblock_task` (the canonical ``scheduled``-exit
+       path) which already handles parent re-gating and writes an ``unblocked``
+       event with the resumed status.
+
+    Archived cards are never touched — ``archived`` is a distinct status, so
+    the ``status='scheduled'`` scan cannot reach them.
+
+    Returns ``{"promoted": int, "deferred": [task_id, ...]}`` — the count
+    promoted and the ids deferred for a human.
+
+    Opens its own IMMEDIATE txn — call OUTSIDE any write txn (same contract
+    as :func:`recompute_ready`). Safe to call every dispatcher tick: the row
+    scan is bounded by the cardinality of ``scheduled`` tasks (typically 0-3
+    per board) and each event lookup uses ``idx_events_task``.
+    """
+    if now is None:
+        now = int(time.time())
+    promoted = 0
+    deferred: list[str] = []
+    with write_txn(conn):
+        rows = conn.execute(
+            "SELECT id FROM tasks WHERE status = 'scheduled' "
+            "ORDER BY id ASC"
+        ).fetchall()
+        for row in rows:
+            task_id = row["id"]
+            ev = conn.execute(
+                "SELECT payload FROM task_events "
+                "WHERE task_id = ? AND kind = 'scheduled' "
+                "ORDER BY id DESC LIMIT 1", (task_id,),
+            ).fetchone()
+            if ev is None:
+                # No recorded schedule event (legacy or hand-rolled UPDATE).
+                # The contract requires a reason; leave it for an operator.
+                continue
+            payload = _json_dict(ev["payload"])
+            reason = payload.get("reason") if isinstance(payload, dict) else None
+            until = _parse_scheduled_until(reason)
+            if until is None or until > now:
+                continue
+            if _scheduled_has_precondition(reason):
+                # Marker elapsed but the reason names preconditions the sweep
+                # cannot verify. Defer for a human — waking it on the marker
+                # alone would re-run the failure the park was written to stop.
+                #
+                # The deferral is recorded ONCE per park: this sweep runs every
+                # dispatcher tick, and re-appending the event each tick would
+                # spam the event log forever on a card that stays parked.
+                # Re-reporting is harmless (the id stays in ``deferred``) but
+                # the event write is what has to be idempotent.
+                already = conn.execute(
+                    "SELECT 1 FROM task_events "
+                    "WHERE task_id = ? AND kind = 'scheduled_promotion_deferred' "
+                    "LIMIT 1", (task_id,),
+                ).fetchone() is not None
+                if task_id not in deferred:
+                    deferred.append(task_id)
+                if not already:
+                    _append_event(
+                        conn, task_id, "scheduled_promotion_deferred",
+                        {
+                            "scheduled_until": until,
+                            "reason": "schedule reason carries a resume precondition",
+                        },
+                    )
+                continue
+            if unblock_task(conn, task_id, allow_nested=True):
+                promoted += 1
+                _append_event(
+                    conn, task_id, "scheduled_promoted",
+                    {"scheduled_until": until, "expired_by": now - until},
+                )
+    return {"promoted": promoted, "deferred": deferred}
+
+
 # --- Claim / complete / block ---
 
 def _parents_satisfied(conn: sqlite3.Connection, task_id: str) -> bool:
@@ -3649,11 +3815,17 @@ def _landing_status_after_parents(conn: sqlite3.Connection, task_id: str) -> str
     return "ready" if _parents_satisfied(conn, task_id) else "todo"
 
 
-def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
+def unblock_task(
+    conn: sqlite3.Connection, task_id: str, *, allow_nested: bool = False,
+) -> bool:
     """``blocked``/``scheduled`` -> its resumable phase (parent re-gated; ``review``
-    when that is where it left off), closing any leaked run first."""
+    when that is where it left off), closing any leaked run first.
+
+    ``allow_nested=True`` opens the write txn as a savepoint — used by the
+    dispatcher tick's ``promote_expired_scheduled`` loop, which batches many
+    such transitions under one outer txn (t_76ca260a / t_e9e31d10)."""
     now = int(time.time())
-    with write_txn(conn):
+    with write_txn(conn, allow_nested=allow_nested):
         resume_status = (
             _resume_status_from_events(conn, task_id)
             if _task_status(conn, task_id) == "blocked"
