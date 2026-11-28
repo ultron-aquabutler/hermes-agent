@@ -49,6 +49,12 @@ from agent.message_sanitization import (
     normalize_finish_reason as _normalize_finish_reason, sanitize_outbound_kwargs, strip_images_for_rejecting_model,
 )
 from agent.no_answer_budget import budget_state
+# Module-level: `handle_max_iterations` passes MAX_ITERATIONS_SUMMARY_REQUEST as a
+# keyword argument, so the name must resolve in THIS module's globals. Importing it
+# only inside `_request_summary` left the caller's reference unbound -> NameError
+# ("name 'MAX_ITERATIONS_SUMMARY_REQUEST' is not defined") every time a turn or a
+# background-review fork exhausted its iteration budget (ad259d108a7).
+from agent.context_compressor import MAX_ITERATIONS_SUMMARY_REQUEST
 from agent.reasoning_summaries import (
     append_streamed_reasoning_detail, separate_glued_reasoning_blocks, streamed_reasoning_detail_text)
 from agent.local_prompt_progress import prompt_progress, with_prompt_progress
