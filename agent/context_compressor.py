@@ -2162,6 +2162,18 @@ If no outstanding task exists, write "None."]""",
         "resolved_questions": (
             "[Questions the user asked that were ALREADY answered — include the answer so it is not repeated]"
         ),
+        "verified_ledger": (
+            "[CRITICAL — anti-re-fetch ledger. List every artifact you have ALREADY read, "
+            "queried, or verified during the turns being compacted, and what was "
+            "established from it. One line per artifact: the source (file path, "
+            "command, or endpoint) followed by the specific fact(s) it proved. "
+            "The next agent reads this section first: anything listed here is "
+            "ALREADY KNOWN and MUST NOT be read, re-read, or re-fetched again — "
+            "re-reading it is wasted work and is the failure mode this section "
+            "exists to prevent. Only list artifacts whose content you actually "
+            "saw in the transcript. If you did not read anything, write "
+            "\"None.\"]"
+        ),
     },
     False: {
         "language": (
@@ -2181,6 +2193,16 @@ Describe agent/tool work only as completed actions, state, or historical work.]"
             "[Runtime, configuration, and technical constraints only. Do not invent user preferences.]"
         ),
         "resolved_questions": "[Write exactly: None. No user-authored questions exist.]",
+        "verified_ledger": (
+            "[CRITICAL — anti-re-fetch ledger. List every artifact you have ALREADY read, "
+            "queried, or verified during the turns being compacted, and what was "
+            "established from it. One line per artifact: the source (file path, "
+            "command, or endpoint) followed by the specific fact(s) it proved. "
+            "The next agent reads this section first: anything listed here is "
+            "ALREADY KNOWN and MUST NOT be read, re-read, or re-fetched again. "
+            "Only list artifacts whose content you actually saw in the transcript. "
+            "If you did not read anything, write \"None.\"]"
+        ),
     },
 }
 
@@ -4643,6 +4665,12 @@ the user's correction and record what changed as a result.]
 
 ## Resolved Questions
 {_section["resolved_questions"]}
+
+## Verified — Do Not Re-Fetch
+{_section["verified_ledger"]}
+[The next agent MUST NOT re-read, re-query, or re-fetch anything listed above.
+Its content is already in this summary. Re-reading it is wasted work.
+Write "None." if nothing was read during the compacted turns.]
 
 ## Relevant Files
 [Files read, modified, or created — with brief note on each]

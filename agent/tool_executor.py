@@ -676,6 +676,36 @@ def _pre_tool_block(agent, ref: _ToolCallRef):
         return None, ref.args
 
 
+def _verified_ledger_refetch(agent, ref: _ToolCallRef) -> str | None:
+    """Return the notice when this call re-reads an artifact in the verified ledger.
+
+    The ledger is the compaction summary's "Verified — Do Not Re-Fetch" section:
+    the artifacts the compacted turns already read. Re-reading one is the
+    failure mode this guard exists to stop (observed 2026-11-24: one artifact
+    read twelve times, each read right after a compaction, while its contents
+    were already in the summary).
+
+    Returns None when the call is not a re-read. Advisory only: the tool does
+    not run and the agent receives the notice instead of the file's contents.
+    """
+    ledger = getattr(agent, "_verified_ledger", None)
+    if not ledger:
+        return None
+    try:
+        from agent.verified_ledger import detect_refetch, refetch_notice
+        entry = detect_refetch(ledger, ref.name, ref.args)
+        if entry is None:
+            return None
+        logger.info(
+            "Blocked re-read of already-verified artifact %s (ledger entry %s)",
+            ref.name, entry,
+        )
+        return refetch_notice(entry)
+    except Exception:
+        logger.debug("verified-ledger re-read check failed", exc_info=True)
+        return None
+
+
 def _dispatch_authorized_once(
     agent,
     state: _ManagedToolResult,
@@ -744,6 +774,23 @@ def _dispatch_authorized_once(
         agent._turns_since_memory = 0
     elif ref.name == "skill_manage":
         agent._iters_since_skill = 0
+
+    # Anti re-fetch: a read of an artifact the compaction summary's
+    # "Verified — Do Not Re-Fetch" ledger already lists is wasted work. The
+    # ledger survives compaction (it lives IN the summary), so this catches the
+    # re-reads a compaction would otherwise reset the consecutive-streak
+    # guardrails out of. Advisory: the tool does not run, and the agent is
+    # handed the notice instead of the file's contents.
+    _ledger_hit = _verified_ledger_refetch(agent, ref)
+    if _ledger_hit is not None:
+        _advance_start_order()
+        state.blocked = True
+        return _blocked_tool_result(
+            agent, ref,
+            block_body={"error": _ledger_hit},
+            block_error_type="verified_ledger_refetch",
+            guardrail_decision=None,
+        )
 
     from agent.terminal_approval_batch import prepare_current_terminal
     prepare_current_terminal(ref)

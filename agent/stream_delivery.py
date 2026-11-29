@@ -208,12 +208,33 @@ class StreamDeliveryMixin:
 
     def _deliver_interim(self, visible: str, *, already_streamed: bool, record: list[str]) -> None:
         """Hand ``visible`` to ``interim_assistant_callback`` and mark ``record`` delivered; swallows callback errors.
-        Commentary is model text ``transform_llm_output`` never sees, so a held turn drops it."""
+        Commentary is model text ``transform_llm_output`` never sees, so a held turn drops it.
+
+        The per-turn cap (``display.interim_message_cap``) is enforced HERE, at the single
+        point every interim delivery passes through: a model that narrates alongside each
+        tool call would otherwise put one chat bubble per tool round in front of the user
+        (50 bubbles across one 104-call turn on 2026-11-24). The cap counts DELIVERED
+        interims, so suppressed ones never consume budget. A negative cap is unlimited."""
         cb = None if getattr(self, "_hold_stream", False) else getattr(self, "interim_assistant_callback", None)
         if cb is None:
             return
+        cap = getattr(self, "_interim_message_cap", None)
+        if cap is None:
+            from agent.interim_message_cap import DEFAULT_INTERIM_MESSAGE_CAP
+            cap = DEFAULT_INTERIM_MESSAGE_CAP
+        if cap == 0:
+            return
+        if cap > 0:
+            delivered = getattr(self, "_interim_message_count", 0) or 0
+            if delivered >= cap:
+                logger.info(
+                    "Interim message cap reached (%d/%d) — suppressing further interim "
+                    "commentary for this turn", delivered, cap,
+                )
+                return
         try:
             cb(visible, already_streamed=already_streamed)
+            self._interim_message_count = (getattr(self, "_interim_message_count", 0) or 0) + 1
             for part in record:
                 self._record_delivered_interim_text(part)
         except Exception:

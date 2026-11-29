@@ -206,6 +206,21 @@ def _mirror_result_onto_live_lists(agent, result, messages, *, direct_path: bool
             forget_message_token_memo(messages, keep=result_messages)
 
 
+def _capture_verified_ledger(agent, result) -> None:
+    """Cache the compaction summary's "Verified — Do Not Re-Fetch" ledger on the agent.
+
+    The ledger survives compaction (it lives IN the summary), which is what lets
+    the tool executor spot a re-read of an artifact the compacted turns already
+    read. Failures are swallowed: a missing ledger only means the anti-re-fetch
+    guard stays dormant.
+    """
+    try:
+        from agent.verified_ledger import capture_verified_ledger
+        capture_verified_ledger(agent, result)
+    except Exception:
+        logger.debug("verified-ledger capture failed", exc_info=True)
+
+
 def _rebind_caller_session_context(agent) -> None:
     """Propagate a rotated session id to the CALLER's thread/ContextVar (idempotent otherwise).
     The worker thread rotated hermes_logging's thread-local id; post-compression tools must resolve
@@ -309,6 +324,7 @@ class CompressionFacadeMixin:
                 )
             _mirror_result_onto_live_lists(self, result, messages, direct_path=direct_path)
             _rebind_caller_session_context(self)
+            _capture_verified_ledger(self, result)
             return result
         finally:
             # Remove only THIS attempt's registration. Completion order is not registration

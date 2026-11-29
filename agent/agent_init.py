@@ -1121,6 +1121,23 @@ def _apply_display_config(agent, _agent_cfg, platform):
     # show_commentary: Codex phase=commentary → interim path (true) or reasoning channel.
     agent.show_commentary = bool(_cfg_dict(_agent_cfg, "display").get("show_commentary", True))
 
+    # Interim-message cap (#137500 family): a model that narrates alongside every tool
+    # call emits one interim assistant message per tool round, and the gateway delivers
+    # each as its own chat bubble. A 104-call turn produced 50 bubbles for the user on
+    # 2026-11-24. Cap the per-turn count so long turns stop spamming; the final
+    # response is never affected. Negative == unlimited (pre-cap behaviour).
+    #
+    # The import is NOT guarded: a guarded import whose except branch re-imports the
+    # SAME module turns a soft degradation into a hard crash of every worker on the
+    # fleet. That is what happened on 2026-11-29 (ModuleNotFoundError in
+    # _apply_display_config, 100% worker crash loop). The module is dependency-free
+    # and its public function is total, so the import cannot fail in a way that
+    # matters — and if it ever does, the worker must crash loudly here rather than
+    # silently run with an unknown cap.
+    from agent.interim_message_cap import interim_message_cap_from_config
+    agent._interim_message_cap = interim_message_cap_from_config(
+        _cfg_dict(_agent_cfg, "display"))
+
     # Window (seconds) for the bounded /fast auto|cold modes (agent.fast_mode).
     agent.fast_auto_seconds = (_agent_cfg.get("agent") or {}).get("fast_auto_seconds", 60)
 

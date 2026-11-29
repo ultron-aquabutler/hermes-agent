@@ -115,6 +115,19 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 scripts/ci/check_lazy_deps_imports.py
 
+      # Every `from agent.X import` must resolve to a module that exists. On 2026-11-29 a
+      # half-applied patch to the deployed agent core imported `agent.interim_message_cap`
+      # and `agent.verified_ledger` — modules that were never written. Every managed worker
+      # died at construction (ModuleNotFoundError in _apply_display_config), the dispatcher ran
+      # `spawned=3 crashed=3` every minute for 82 minutes, and 32 cards auto-blocked. The
+      # import sat inside a function, so only a runtime crash surfaced it. The guard also
+      # flags an `except` branch that re-imports the module the guarded import just failed on —
+      # that shape turned a soft degradation into a fleet-wide crash. Local:
+      # `python scripts/ci/check_agent_imports_resolve.py`.
+      - name: Check agent package imports resolve
+        if: ${{ !cancelled() }}
+        run: python3 scripts/ci/check_agent_imports_resolve.py
+
       # ── Pull requests: unrelated histories ────────────────────────────────────────────────
 
       # PR #25045 was merged from a branch disconnected from main's history; GitHub's merge UI

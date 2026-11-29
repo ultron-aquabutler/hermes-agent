@@ -947,6 +947,11 @@ DEFAULT_CONFIG = {
         # Codex Responses commentary channel: true delivers completed commentary as mid-turn interim
         # updates; false routes it to reasoning (visible only with show_reasoning).
         "show_commentary": True,
+        # Gateway: max DELIVERED mid-turn interim assistant messages per turn. A model that
+        # narrates alongside every tool call otherwise puts one chat bubble per tool round in
+        # front of the user (50 bubbles across one 104-call turn on 2026-11-24). 0 delivers no
+        # interims at all; a negative value is unlimited (the pre-cap behaviour).
+        "interim_message_cap": 8,
         "tool_progress_command": False,  # enable /verbose command in messaging gateway
         # display.tool_progress_overrides is deprecated (use display.platforms); a user-set value is
         # still honored at runtime and folded into platforms by migration.
