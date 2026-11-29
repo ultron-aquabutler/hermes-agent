@@ -622,6 +622,14 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         self._updates_dispatched_total: int = 0
         self._ingress_dispatched_seen: int = 0
         self._ingress_stalled_heartbeats: int = 0
+        # Queued-update redelivery accounting (t_1915c9a3, C3): armed when a connection
+        # PRESERVES Telegram's pending queue, so the updates a human sent while the adapter
+        # was not polling are counted and logged instead of vanishing. The 2026-10-23 outage
+        # lost an hour to exactly this: five DMs were received and flushed, no obligation row
+        # was written, and nothing said the message was lost. See _count_queued_update_redelivery.
+        self._queued_updates_preserved: bool = False
+        self._redelivered_updates_count: int = 0
+        self._redelivered_updates_logged: bool = False
         # Live @username: PTB caches getMe() at initialize() and only rewrites it inside get_me(), so a
         # BotFather rename leaves self._bot.username stale; routing reads _current_bot_username().
         self._bot_username_observed: Optional[str] = None
@@ -1665,6 +1673,46 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         accepted generation, so a late response from a fenced poll cannot inflate the backlog."""
         if isinstance(result, list) and result:
             self._updates_received_total += len(result)
+            # A queue this connection PRESERVED hands back what the human sent while we were
+            # not polling. Count it so a late answer is distinguishable from a lost message.
+            self._count_queued_update_redelivery(len(result))
+
+    def _count_queued_update_redelivery(self, count: int) -> None:
+        """Count updates that arrived from a queue this connection PRESERVED (t_1915c9a3, C3).
+
+        A cold boot that preserves Telegram's pending queue, or a reconnect after a confirmed
+        polling stall, hands us back the updates the human sent while we were not polling. Those
+        updates must never be lost silently: the count is logged so an operator can tell "the bot
+        answered late" apart from "the bot never saw it".
+
+        The counter is armed by ``_arm_queued_update_redelivery`` (called from the preserved
+        branch of ``_cold_boot_drop_pending`` and from the reconnect paths). One INFO line is
+        emitted for the FIRST batch — that is the "these came back from the queue" signal the
+        operator needs — and later batches keep counting silently so a burst of N updates does
+        not produce N log lines.
+
+        ``count`` is the number of updates in ONE getUpdates response.
+        """
+        if not self._queued_updates_preserved:
+            return
+        self._redelivered_updates_count += count
+        if self._redelivered_updates_logged:
+            return
+        self._redelivered_updates_logged = True
+        logger.info(
+            "[%s] redelivered %d queued update(s) after stall (preserved Telegram queue)",
+            self.name, self._redelivered_updates_count)
+
+    def _arm_queued_update_redelivery(self) -> None:
+        """Arm the redelivery counter for a connection that preserves Telegram's pending queue.
+
+        Called when the queue is preserved (cold boot with the knob off, or any reconnect) so the
+        next batch of updates Telegram hands us is counted and logged rather than silently
+        swallowed by an operator who never sees them.
+        """
+        self._queued_updates_preserved = True
+        self._redelivered_updates_count = 0
+        self._redelivered_updates_logged = False
 
     def _instrument_polling_request(self, request):
         """Instrument one dedicated PTB getUpdates request with progress tracking.
@@ -2912,6 +2960,11 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 "(platforms.telegram.extra.drop_pending_on_cold_boot: %s)",
                 self.name, "dropping" if drop_pending else "preserving",
                 "true" if self._drop_pending_on_cold_boot else "false")
+        # Arm the redelivery counter only when the queue is PRESERVED: those are the updates the
+        # human sent while we were not polling, and they must be counted and logged rather than
+        # vanish (t_1915c9a3, C3). A cold boot that drops the queue has nothing to redeliver.
+        if not drop_pending:
+            self._arm_queued_update_redelivery()
         return drop_pending
 
     async def _start_webhook_mode(self, webhook_url: str, *, is_reconnect: bool) -> None:
