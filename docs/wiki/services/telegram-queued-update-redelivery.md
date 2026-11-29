@@ -9,6 +9,11 @@ a trace, what changed, and how to tell the three "no reply" cases apart.
 > logs every preserved backlog. This page ships in the same commit as the
 > code it describes; the operator-facing mirror is
 > `Homelab/20-Infrastructure/Hermes/hermes-gateway.md` in the Obsidian vault.
+>
+> **Provenance.** The card that owns this work is `t_ab25bd5a`. The incident
+> behind it was diagnosed under `t_1915c9a3` ("never silently drop an inbound
+> DM" — the 2026-10-23 outage, item C3), which is where the "five DMs
+> received and flushed, no obligation row written" finding came from.
 
 ## Overview
 
@@ -29,6 +34,8 @@ ignored me" — no error, no log line, no reply, ever.
 |---|---|
 | Cold-boot decision | `plugins/platforms/telegram/adapter.py` → `_cold_boot_drop_pending()` |
 | Redelivery counter | `plugins/platforms/telegram/adapter.py` → `_count_queued_update_redelivery()`, `_arm_queued_update_redelivery()` |
+| Queued-vs-fresh classifier | `plugins/platforms/telegram/adapter.py` → `_is_queued_update()`, `_update_sent_timestamp()` |
+| Episode close / log emission | `plugins/platforms/telegram/adapter.py` → `_flush_queued_update_redelivery()` |
 | Polling instrumentation | `plugins/platforms/telegram/adapter.py` → `_instrument_polling_request()` |
 | Per-bot receipt file | `plugins/platforms/telegram/update_admission.py` → `telegram_update_receipts_<bot_id>.json` |
 | Config key | `platforms.telegram.extra.drop_pending_on_cold_boot` (also accepted at the top level of the `platforms.telegram` block) |
@@ -109,12 +116,52 @@ The adapter emits **one** INFO line per preservation episode:
 [Telegram] redelivered 3 queued update(s) after stall (preserved Telegram queue)
 ```
 
-The first batch logs the running total; later batches in the same episode
-keep counting silently, so a burst of N updates does not produce N log lines.
+#### What the line means — and what it does not
+
+**The line is evidence that Telegram held a backlog and it came back.** It is
+*not* a generic "something arrived after a restart" marker. Two rules make
+that true:
+
+1. **Only provably-queued updates are counted.** Telegram stamps every
+   message with its server-side send time. The adapter records the wall-clock
+   instant of the preserving connect and compares it against that send time.
+   An update sent **before** the connect was sent while the adapter was not
+   polling — Telegram held it and handed it back — and it is counted. An
+   update sent **after** the connect is a fresh message that merely arrived
+   late, and it is **never** claimed.
+2. **An update with no send time is never claimed.** Polls, poll answers and
+   chat-member churn carry no datable payload, so they cannot be *proven*
+   queued. Under-claiming costs visibility; a fabricated line costs trust.
+
+The episode closes on the first poll that contains nothing queued — that is
+Telegram handing the queue back — and the line reports the **full episode
+total**, not just the first batch. So a backlog split across two polls
+(`40` then `28`) is reported as `redelivered 68 queued update(s) after stall`,
+once. If a busy gateway keeps every poll full and the episode never drains,
+the total is reported when the next preserving connect arms the counter, so
+a count is never lost.
 
 **A preserving cold boot with no redelivery line is normal** — it means
 Telegram's queue was empty (already delivered, or expired past the 24h
-window). It is not evidence of a dropped message.
+window), or everything it held arrived as fresh traffic. It is not evidence
+of a dropped message.
+
+> **The wording is historical.** "after stall" is the card's acceptance-criteria
+> string and operators grep for it, so it is preserved verbatim — but the
+> episode may equally be a cold boot after a gateway restart. Read it as
+> *"N updates that Telegram had queued were redelivered after the connection
+> was re-established"*, not as a claim that a stall was detected.
+
+#### The false positive this replaces
+
+An earlier version of this counter armed itself on **every** cold boot and
+never disarmed, so the *first* update of any kind after a restart was logged
+as a redelivery. In the live journal that produced 23 claims against 3 real
+stall episodes — 21 of them for a single ordinary inbound DM, with no stall
+and nothing queued. The line fired on every ordinary message after a
+restart, carried no information about loss, and read to an operator like a
+replay incident that never happened. The send-time comparison above closes
+that path: an ordinary message now produces no line at all.
 
 ### Why "preserve" is safe: the receipt file
 
@@ -197,8 +244,20 @@ grep "polling stall" ~/.hermes/logs/gateway.log | tail
 
 A stall rebuilds the adapter through the reconnect path, which preserves the
 queue. The rebuild is followed by a `redelivered N queued update(s) after
-stall` line if Telegram actually had anything queued. **No redelivery line
-after a stall means the queue was empty** — not that a message was eaten.
+stall` line if Telegram actually had anything queued — i.e. if it held
+updates that were sent **before** the reconnect. **No redelivery line after a
+stall means the queue was empty** (or everything it held arrived as fresh
+traffic) — not that a message was eaten.
+
+### A redelivery line appears for an ordinary message
+
+It should not. If you see `redelivered 1 queued update(s) after stall` for a
+message that was plainly typed *after* the gateway came up, the classifier
+is not seeing the update's send time — check that the update payload carries
+a `date` (Telegram sets it on the server) and that the adapter's clock is
+sane. A `callback_query` is dated by its **tap** time, not by the date of the
+message it refers to, so tapping a button on an old message is not a queued
+update.
 
 ## Dependencies & Topology
 
@@ -242,5 +301,6 @@ after a stall means the queue was empty** — not that a message was eaten.
 
 | Date | Change | Commit |
 |---|---|---|
+| 2026-11-29 | **Corrected the redelivery counter.** It armed on every cold boot and never disarmed, so the first update of any kind after a restart was claimed as a redelivery — 23 claims against 3 real stall episodes in the live journal, 21 of them for a single ordinary inbound DM. The counter now compares Telegram's server-side send time against the instant of the preserving connect, so only provably-queued updates are counted; an ordinary message after a routine restart produces no line. The episode closes on the first empty poll and reports the full total. Regression test added for the false-positive path. | kanban `t_ab25bd5a` (review round 1), branch `fix/telegram-queued-redelivery-t_ab25bd5a` |
 | 2026-11-29 | Landed the redelivery counter and the stall-during-a-DM regression test on `canonical-deploy-live`. The counter was live in the working tree but **uncommitted**, so a checkout or deploy would have silently lost it. This page ships with that commit. | kanban `t_ab25bd5a`, branch `fix/telegram-queued-redelivery-t_ab25bd5a` |
 | 2026-10-29 | Cold boot preserves Telegram's pending queue; conflict recovery no longer discards it; stalled redelivery is logged instead of being silent. | `9684574a6c` (`fix/telegram-dm-drop-pending-t_ab25bd5a`) |

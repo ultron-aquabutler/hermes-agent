@@ -622,14 +622,21 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         self._updates_dispatched_total: int = 0
         self._ingress_dispatched_seen: int = 0
         self._ingress_stalled_heartbeats: int = 0
-        # Queued-update redelivery accounting (t_1915c9a3, C3): armed when a connection
-        # PRESERVES Telegram's pending queue, so the updates a human sent while the adapter
-        # was not polling are counted and logged instead of vanishing. The 2026-10-23 outage
-        # lost an hour to exactly this: five DMs were received and flushed, no obligation row
-        # was written, and nothing said the message was lost. See _count_queued_update_redelivery.
+        # Queued-update redelivery accounting (t_ab25bd5a): armed when a connection PRESERVES
+        # Telegram's pending queue, so the updates a human sent while the adapter was not
+        # polling are counted and logged instead of vanishing. The incident behind it was
+        # diagnosed under t_1915c9a3 ("never silently drop an inbound DM", the 2026-10-23
+        # outage — C3): five DMs were received and flushed, no obligation row was written,
+        # and nothing said the message was lost. See _count_queued_update_redelivery.
+        #
+        # ``_queued_update_boundary_ts`` is the wall-clock instant of the preserving connect.
+        # Telegram stamps every message with the server-side send time, so an update dated
+        # BEFORE that instant was sent while we were not polling — that is what makes it a
+        # queued update rather than a fresh one. Without this boundary the counter claimed
+        # the first ordinary message after every routine restart as a redelivery.
         self._queued_updates_preserved: bool = False
         self._redelivered_updates_count: int = 0
-        self._redelivered_updates_logged: bool = False
+        self._queued_update_boundary_ts: Optional[float] = None
         # Live @username: PTB caches getMe() at initialize() and only rewrites it inside get_me(), so a
         # BotFather rename leaves self._bot.username stale; routing reads _current_bot_username().
         self._bot_username_observed: Optional[str] = None
@@ -1671,14 +1678,18 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
     def _record_updates_received(self, result) -> None:
         """Count updates Telegram handed us on the getUpdates wire (#102260). Only reached for the
         accepted generation, so a late response from a fenced poll cannot inflate the backlog."""
-        if isinstance(result, list) and result:
+        if not isinstance(result, list):
+            return
+        if result:
             self._updates_received_total += len(result)
-            # A queue this connection PRESERVED hands back what the human sent while we were
-            # not polling. Count it so a late answer is distinguishable from a lost message.
-            self._count_queued_update_redelivery(len(result))
+        # A queue this connection PRESERVED hands back what the human sent while we were
+        # not polling. Count it so a late answer is distinguishable from a lost message.
+        # Called for EMPTY batches too: the first batch with nothing queued is what tells us
+        # Telegram handed its queue back and the preservation episode is over.
+        self._count_queued_update_redelivery(result)
 
-    def _count_queued_update_redelivery(self, count: int) -> None:
-        """Count updates that arrived from a queue this connection PRESERVED (t_1915c9a3, C3).
+    def _count_queued_update_redelivery(self, result: list) -> None:
+        """Count updates that arrived from a queue this connection PRESERVED (t_ab25bd5a).
 
         A cold boot that preserves Telegram's pending queue, or a reconnect after a confirmed
         polling stall, hands us back the updates the human sent while we were not polling. Those
@@ -1686,33 +1697,112 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         answered late" apart from "the bot never saw it".
 
         The counter is armed by ``_arm_queued_update_redelivery`` (called from the preserved
-        branch of ``_cold_boot_drop_pending`` and from the reconnect paths). One INFO line is
-        emitted for the FIRST batch — that is the "these came back from the queue" signal the
-        operator needs — and later batches keep counting silently so a burst of N updates does
-        not produce N log lines.
+        branch of ``_cold_boot_drop_pending``) and records the wall-clock instant of that
+        connection. Telegram stamps each message with its server-side send time, so an update
+        whose send time PREDATES the boundary was sent while we were not polling — a genuinely
+        queued update. An update sent AFTER the boundary is a fresh message that happened to
+        arrive after the restart, and must never be claimed as a redelivery.
 
-        ``count`` is the number of updates in ONE getUpdates response.
+        The episode closes on the first batch that contains nothing queued: Telegram has handed
+        back everything it held, and the line is emitted with the full episode total.
+
+        ``result`` is the raw ``result`` list of ONE getUpdates response.
         """
         if not self._queued_updates_preserved:
             return
-        self._redelivered_updates_count += count
-        if self._redelivered_updates_logged:
+        queued = sum(1 for update in result if self._is_queued_update(update))
+        if queued:
+            self._redelivered_updates_count += queued
             return
-        self._redelivered_updates_logged = True
-        logger.info(
-            "[%s] redelivered %d queued update(s) after stall (preserved Telegram queue)",
-            self.name, self._redelivered_updates_count)
+        # Nothing queued in this batch: Telegram handed back everything it held. Close the
+        # episode — the next ordinary message must not be claimed as a redelivery.
+        self._flush_queued_update_redelivery()
+
+    def _is_queued_update(self, update) -> bool:
+        """True when ``update`` is PROVABLY one Telegram queued while we were not polling.
+
+        Telegram stamps a message with the server-side send time. An update sent before the
+        preservation boundary was sent while the adapter was down or reconnecting, so Telegram
+        held it and handed it back — that is a queued update. An update sent after the
+        boundary is a fresh message that merely arrived after the restart.
+
+        Updates with no datable payload (polls, poll answers, chat-member churn) carry no
+        send time, so they cannot be proven queued and are never claimed. Under-claiming is
+        the safe direction: a missing line costs visibility, a fabricated line costs trust.
+        """
+        if not isinstance(update, dict):
+            return False
+        boundary = self._queued_update_boundary_ts
+        if boundary is None:
+            return False
+        sent_at = self._update_sent_timestamp(update)
+        if sent_at is None:
+            return False
+        return sent_at < boundary
+
+    @staticmethod
+    def _update_sent_timestamp(update: dict) -> Optional[float]:
+        """The server-side send time of a Telegram update, or None when it carries none.
+
+        Every message-shaped update carries a ``date`` (Unix seconds, set by Telegram's
+        servers). ``callback_query`` carries its own ``date`` for the tap itself, so an old
+        message's inline button is dated when it was tapped, not when it was posted.
+        """
+        candidates = (
+            ("callback_query", "date"),
+            ("message", "date"),
+            ("edited_message", "date"),
+            ("channel_post", "date"),
+            ("edited_channel_post", "date"),
+        )
+        for outer, inner in candidates:
+            payload = update.get(outer)
+            if not isinstance(payload, dict):
+                continue
+            if outer == "callback_query":
+                # The tap's own timestamp; the nested message's date is the original post.
+                stamp = payload.get(inner)
+                if isinstance(stamp, (int, float)):
+                    return float(stamp)
+                message = payload.get("message")
+                if isinstance(message, dict) and isinstance(message.get("date"), (int, float)):
+                    return float(message["date"])
+                continue
+            stamp = payload.get(inner)
+            if isinstance(stamp, (int, float)):
+                return float(stamp)
+        return None
+
+    def _flush_queued_update_redelivery(self) -> None:
+        """Close the preservation episode, logging the queued-update total it accumulated.
+
+        Emits one INFO line per episode when something was actually queued. The line is the
+        operator's signal that a backlog was redelivered rather than lost — it must never
+        appear for an ordinary message after a routine restart.
+        """
+        if not self._queued_updates_preserved:
+            return
+        count = self._redelivered_updates_count
+        self._queued_updates_preserved = False
+        self._redelivered_updates_count = 0
+        self._queued_update_boundary_ts = None
+        if count:
+            logger.info(
+                "[%s] redelivered %d queued update(s) after stall (preserved Telegram queue)",
+                self.name, count)
 
     def _arm_queued_update_redelivery(self) -> None:
         """Arm the redelivery counter for a connection that preserves Telegram's pending queue.
 
         Called when the queue is preserved (cold boot with the knob off, or any reconnect) so the
-        next batch of updates Telegram hands us is counted and logged rather than silently
-        swallowed by an operator who never sees them.
+        next batch of updates Telegram hands us is classified against the connect instant: only
+        updates sent BEFORE it were queued, and only those are counted.
         """
+        # Close a still-open previous episode first so its total is never lost.
+        self._flush_queued_update_redelivery()
         self._queued_updates_preserved = True
         self._redelivered_updates_count = 0
-        self._redelivered_updates_logged = False
+        self._queued_update_boundary_ts = time.time()
 
     def _instrument_polling_request(self, request):
         """Instrument one dedicated PTB getUpdates request with progress tracking.
@@ -2962,7 +3052,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 "true" if self._drop_pending_on_cold_boot else "false")
         # Arm the redelivery counter only when the queue is PRESERVED: those are the updates the
         # human sent while we were not polling, and they must be counted and logged rather than
-        # vanish (t_1915c9a3, C3). A cold boot that drops the queue has nothing to redeliver.
+        # vanish (t_ab25bd5a). A cold boot that drops the queue has nothing to redeliver.
         if not drop_pending:
             self._arm_queued_update_redelivery()
         return drop_pending
