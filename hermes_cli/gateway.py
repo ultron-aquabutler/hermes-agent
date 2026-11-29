@@ -2207,42 +2207,91 @@ SERVICE_DESCRIPTION = "Hermes Agent Gateway - Messaging Platform Integration"
 #   * base            DEFAULT_STARTUP_WATCHDOG_TIMEOUT_S = 300s
 #   * CPU fallback    up to _MAX_CPU_EXTENSIONS = 3 extensions of 300s each  => +900s
 #   * phase leases    _MAX_LEASE_S = 900s per call, RENEWABLE by the phase
-# The lease path is unbounded in principle, so the value below is the CPU-extension worst
-# case (300 + 3*300 = 1200s) plus one lease margin (900s) = 2100s, rounded up. Observed
-# 2026-10-23: the startup watchdog was still honoring a 'state_db_unclean_integrity_check'
-# lease 33 minutes after start (3.18GB state.db repair).
+# The lease path is unbounded in principle, so a fixed constant is a guess: the observed
+# 2026-10-23 boot was still honoring a 'state_db_unclean_integrity_check' lease 33 minutes
+# after start (3.18GB state.db repair), and the 2100s constant killed the gateway mid-check
+# again on 2026-10-24 21:11:46 -> SIGKILL -> re-dirtied DB -> restart loop.
 #
-# Overridable with HERMES_SYSTEMD_TIMEOUT_START_SEC for a host whose state.db is smaller
-# (or a deployment that prefers a tighter boot budget). The value must stay comfortably
-# above the watchdog interval, since a Type=notify unit that never reaches READY=1 is
-# killed and restarted in a loop.
+# So the default is DERIVED, not hardcoded:
+#   watchdog budget (300 + 3*300 = 1200s)
+#   + the unclean-integrity-check lease, scaled by the local state.db size
+#     (900s for a small DB; one lease per 512MB, so a 3.1GB DB gets 6 leases = 5400s)
+#   + a margin so a boot that is merely slow still reaches READY=1.
+#
+# HERMES_SYSTEMD_TIMEOUT_START_SEC overrides the whole thing for a host that wants a
+# different budget. The value must stay comfortably above the watchdog interval, since a
+# Type=notify unit that never reaches READY=1 is killed and restarted in a loop.
 _SYSTEMD_WATCHDOG_TIMEOUT_START_SEC = 2100
 
+# The startup-watchdog's own worst case, in seconds:
+#   base timeout + (_MAX_CPU_EXTENSIONS + 1) * base timeout.
+# Mirrors hermes_startup_watchdog.py; kept literal here so hermes_cli/gateway.py does not
+# import the startup watchdog (which imports the gateway at module scope).
+_STARTUP_WATCHDOG_BASE_TIMEOUT_S = 300.0
+_STARTUP_WATCHDOG_CPU_EXTENSIONS = 3
 
-def _systemd_timeout_start_sec() -> int:
+# One phase-lease window (hermes_startup_watchdog._MAX_LEASE_S) buys this much state.db
+# integrity-check progress. The check is I/O bound on the DB file, so its runtime scales
+# with the DB's size.
+_STATE_DB_LEASE_BYTES = 512 * 1024 * 1024
+
+# Slack on top of the derived budget, so a boot that is slower than the estimate still
+# reaches READY=1 rather than being SIGKILLed and re-dirtied.
+_SYSTEMD_TIMEOUT_START_MARGIN_SEC = 300
+
+
+def _state_db_size_bytes(hermes_home: str | Path | None = None) -> int:
+    """Size of the profile's state.db in bytes; 0 when it is absent or unreadable."""
+    home = Path(hermes_home) if hermes_home else Path(os.path.expanduser("~")) / ".hermes"
+    try:
+        return (home / "state.db").stat().st_size
+    except OSError:
+        return 0
+
+
+def _derived_systemd_timeout_start_sec(hermes_home: str | Path | None = None) -> int:
+    """TimeoutStartSec derived from the startup watchdog's budget and the local state.db.
+
+    A Type=notify unit is SIGKILLed by systemd when it does not reach READY=1 within
+    TimeoutStartSec, so this value must cover the slowest legitimate boot. The boot cost
+    is dominated by the unclean-exit state.db integrity check, which is I/O bound on the
+    DB file: a 3.1GB DB takes 35-60 minutes on this disk, well past any fixed constant.
+    """
+    watchdog_budget = _STARTUP_WATCHDOG_BASE_TIMEOUT_S * (
+        1 + _STARTUP_WATCHDOG_CPU_EXTENSIONS
+    )
+    db_bytes = _state_db_size_bytes(hermes_home)
+    leases = max(1, -(-db_bytes // _STATE_DB_LEASE_BYTES))  # ceil
+    return int(
+        watchdog_budget + leases * 900.0 + _SYSTEMD_TIMEOUT_START_MARGIN_SEC
+    )
+
+
+def _systemd_timeout_start_sec(hermes_home: str | Path | None = None) -> int:
     """TimeoutStartSec for the Type=notify watchdog unit, in seconds.
 
-    Defaults to ``_SYSTEMD_WATCHDOG_TIMEOUT_START_SEC``; overridable via
-    ``HERMES_SYSTEMD_TIMEOUT_START_SEC``. Garbage or a non-positive value falls back to
-    the default rather than emitting a unit systemd would reject.
+    Defaults to the value derived from the startup-watchdog budget and the local state.db
+    size; overridable via ``HERMES_SYSTEMD_TIMEOUT_START_SEC``. Garbage or a non-positive
+    value falls back to the derived default rather than emitting a unit systemd would reject.
     """
+    derived = _derived_systemd_timeout_start_sec(hermes_home)
     raw = os.environ.get("HERMES_SYSTEMD_TIMEOUT_START_SEC", "").strip()
     if not raw:
-        return int(_SYSTEMD_WATCHDOG_TIMEOUT_START_SEC)
+        return derived
     try:
         value = int(raw)
     except (TypeError, ValueError):
         logger.warning(
             "Ignoring non-numeric HERMES_SYSTEMD_TIMEOUT_START_SEC=%r; using %ss",
-            raw, _SYSTEMD_WATCHDOG_TIMEOUT_START_SEC,
+            raw, derived,
         )
-        return int(_SYSTEMD_WATCHDOG_TIMEOUT_START_SEC)
+        return derived
     if value <= 0:
         logger.warning(
             "Ignoring non-positive HERMES_SYSTEMD_TIMEOUT_START_SEC=%r; using %ss",
-            raw, _SYSTEMD_WATCHDOG_TIMEOUT_START_SEC,
+            raw, derived,
         )
-        return int(_SYSTEMD_WATCHDOG_TIMEOUT_START_SEC)
+        return derived
     return value
 
 
@@ -3298,7 +3347,7 @@ def generate_systemd_unit(system: bool = False, run_as_user: str | None = None) 
         systemd_type, systemd_watchdog_directives = (
             "notify",
             f"NotifyAccess=main\nWatchdogSec={watchdog_seconds}s\n"
-            f"TimeoutStartSec={_systemd_timeout_start_sec()}s\n",
+            f"TimeoutStartSec={_systemd_timeout_start_sec(hermes_home)}s\n",
         )
     path_entries.extend(_build_user_local_paths(user_home, path_entries))
     path_entries.extend(_build_wsl_interop_paths(path_entries))

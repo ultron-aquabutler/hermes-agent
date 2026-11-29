@@ -84,7 +84,7 @@ def test_timeout_start_sec_honours_the_env_override(monkeypatch):
 
 
 def test_timeout_start_sec_rejects_garbage(monkeypatch):
-    """A bad override falls back to the default instead of emitting an invalid unit."""
+    """A bad override falls back to the derived default instead of emitting an invalid unit."""
     monkeypatch.setattr(
         gateway_cli,
         "load_gateway_config",
@@ -95,7 +95,62 @@ def test_timeout_start_sec_rejects_garbage(monkeypatch):
 
     unit = gateway_cli.generate_systemd_unit(system=False)
 
-    assert f"TimeoutStartSec={gateway_cli._SYSTEMD_WATCHDOG_TIMEOUT_START_SEC}s" in unit
+    expected = gateway_cli._derived_systemd_timeout_start_sec(
+        gateway_cli.get_hermes_home()
+    )
+    assert f"TimeoutStartSec={expected}s" in unit
+    assert "TimeoutStartSec=not-a-number" not in unit
+
+
+def test_timeout_start_sec_scales_with_the_local_state_db_size(tmp_path, monkeypatch):
+    """A big state.db must buy a bigger boot window.
+
+    The unclean-exit integrity check is I/O bound on the DB file: a 3.1GB DB took 35-60
+    minutes on this host's disk. A fixed TimeoutStartSec SIGKILLed the gateway mid-check
+    (2026-10-24 21:11:46) -> re-dirtied the DB -> restart loop. The derived default must
+    grow with the DB, so a big DB cannot be killed by a budget sized for a small one.
+    """
+    monkeypatch.setattr(
+        gateway_cli,
+        "load_gateway_config",
+        lambda: GatewayConfig.from_dict({"systemd_watchdog_seconds": 180}),
+        raising=False,
+    )
+    monkeypatch.delenv("HERMES_SYSTEMD_TIMEOUT_START_SEC", raising=False)
+
+    small = gateway_cli._derived_systemd_timeout_start_sec(tmp_path)
+
+    big_home = tmp_path / "big"
+    big_home.mkdir()
+    (big_home / "state.db").write_bytes(b"\0" * (gateway_cli._STATE_DB_LEASE_BYTES + 1))
+
+    big = gateway_cli._derived_systemd_timeout_start_sec(big_home)
+
+    assert big > small, (
+        f"a larger state.db must buy a larger boot window ({big} <= {small})"
+    )
+    # One extra lease window per extra 512MB of DB.
+    assert big - small == 900
+
+
+def test_derived_timeout_start_sec_covers_the_startup_watchdog_budget(tmp_path):
+    """The derived budget must exceed the startup watchdog's own worst case.
+
+    A Type=notify unit killed before READY=1 is SIGKILLed and restarted in a loop, so
+    TimeoutStartSec has to cover the watchdog budget the boot is racing against.
+    """
+    derived = gateway_cli._derived_systemd_timeout_start_sec(tmp_path)
+    watchdog_budget = gateway_cli._STARTUP_WATCHDOG_BASE_TIMEOUT_S * (
+        1 + gateway_cli._STARTUP_WATCHDOG_CPU_EXTENSIONS
+    )
+    assert derived > watchdog_budget
+
+
+def test_derived_timeout_start_sec_is_sane_without_a_state_db(tmp_path):
+    """A missing state.db must not produce a zero or absurd budget."""
+    derived = gateway_cli._derived_systemd_timeout_start_sec(tmp_path / "absent")
+    assert derived >= 2100
+    assert derived < 100000
 
 
 
