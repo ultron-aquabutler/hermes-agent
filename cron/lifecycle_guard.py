@@ -657,9 +657,15 @@ def _executable_name(token: str) -> str:
     return Path(token).name or token
 
 
-def _peel_transparent_prefixes(segment: list[str], index: int) -> int:
+def _peel_transparent_prefixes(segment: list[str], index: int, *, single_step: bool = False) -> int:
     """Index of the command a wrapper chain actually executes. Unchanged if not a wrapper; may be
-    ``len(segment)`` when a wrapper has no operand — callers must bounds-check."""
+    ``len(segment)`` when a wrapper has no operand — callers must bounds-check.
+
+    ``single_step=True`` peels exactly ONE wrapper instead of the whole chain. The chain peel is
+    right for finding the command a wrapper runs, but it steps over an intermediate wrapper we
+    may want to see by name (the ``systemd-run`` in ``sudo systemd-run ...``) — for that, step one
+    wrapper at a time.
+    """
     for _ in range(_MAX_PREFIX_PEELS):
         if index >= len(segment):
             return index
@@ -684,6 +690,8 @@ def _peel_transparent_prefixes(segment: list[str], index: int) -> int:
         for _ in range(_TRANSPARENT_PREFIX_OPERANDS.get(name, 0)):
             if index < len(segment) and not segment[index].startswith("-"):
                 index += 1
+        if single_step:
+            return index
     return index
 
 
@@ -716,6 +724,188 @@ def contains_launchctl_submit_command(command: str) -> bool:
             if arguments and arguments[0].lower() in {"submit", "bootstrap"}:
                 return True
     return False
+
+
+# --- systemd-run transient units (t_1915c9a3) ------------------------------------------------
+
+# Unit names that name THE gateway. A transient unit created under one of these names collides
+# with the running gateway's unit: systemd refuses to create a second unit with the same name, so
+# the transient unit never starts, and the INTENT (``--unit=hermes-gateway.service``) is either a
+# restart attempt laundered through ``systemd-run`` or a unit-name collision that fails late and
+# opaquely. Either way it must not run from inside the gateway.
+_GATEWAY_UNIT_NAMES = frozenset({
+    "hermes-gateway.service",
+    "gateway.service",
+    "gateway-default.service",
+})
+
+# ``systemd-run`` options that DEFER the unit: the payload does not run now, it runs later on
+# systemd's schedule, outside this process's lifetime and outside the referenced-script walk.
+# ``--on-active=30`` is the shape from the 2026-10-23 incident (``gw-cycle-20261023``).
+_SYSTEMD_RUN_TIMER_OPTIONS = frozenset({
+    "--on-active", "--on-calendar", "--on-boot", "--on-startup",
+    "--timer-property", "--on-unit-active", "--on-unit-inactive",
+})
+
+# Options that carry a value (the value is the NEXT token) and the options that are standalone
+# flags. ``systemd-run`` spells most options with a single dash (``-u``, ``-p``) but accepts the
+# double-dash form too, so both are listed.
+_SYSTEMD_RUN_VALUE_OPTIONS = frozenset({
+    "-u", "--unit", "-p", "--property", "-E", "--setenv", "--slice",
+    "--description", "--uid", "--gid", "--on-calendar", "--service-type",
+    "--on-active", "--on-boot", "--on-startup", "--timer-property",
+    "--on-unit-active", "--on-unit-inactive", "--working-directory", "--wd",
+})
+
+# ``systemd-run --scope`` creates a transient SCOPE (a cgroup, not a service) that dies with its
+# holder. Hermes uses it legitimately for managed-worker cgroup isolation
+# (``gateway/session_worker_scope.py``: ``systemd-run --user --scope --unit
+# hermes-worker-<suffix>.scope --collect --property ... -- /bin/sh -c ...``). A scope cannot
+# restart the gateway: it is not a service, it has no ExecStart, and ``--collect`` reaps it when
+# its holder exits. Scope units are therefore NOT the laundered-restart shape and must stay
+# allowed — blocking them would break every managed worker's cgroup isolation.
+_SYSTEMD_RUN_SCOPE_FLAG = "--scope"
+
+
+def _systemd_run_arguments(segment: list[str]) -> Optional[list[str]]:
+    """The ``systemd-run`` argument tail of *segment*, or None when it does not execute one.
+
+    ``systemd-run`` is itself a TRANSPARENT wrapper (``_TRANSPARENT_COMMAND_PREFIXES``), so
+    ``_peel_transparent_prefixes`` walks PAST it to the payload it runs. That is the right
+    behaviour for the payload scan, but it hides the ``systemd-run`` invocation itself — which is
+    exactly what this guard is about. So the wrapper chain is walked by hand: transparent
+    prefixes are peeled until a ``systemd-run`` token appears, and that token's tail is returned.
+
+    ``sudo systemd-run ...`` and ``env FOO=bar systemd-run ...`` are handled by the same walk.
+    """
+    index = _command_token_index(segment)
+    if index is None:
+        return None
+    for _ in range(_MAX_PREFIX_PEELS):
+        if index >= len(segment):
+            return None
+        name = _executable_name(segment[index])
+        if name == "systemd-run":
+            return segment[index + 1:]
+        if name not in _TRANSPARENT_COMMAND_PREFIXES:
+            return None
+        # Peel ONE wrapper step, not the whole chain: ``_peel_transparent_prefixes`` walks the
+        # ENTIRE prefix chain in one call and would step straight over the ``systemd-run`` token
+        # we are looking for (``sudo systemd-run ...`` peels to the payload, skipping it). Step
+        # one wrapper at a time so ``systemd-run`` is seen at its own position.
+        index = _peel_transparent_prefixes(segment, index, single_step=True)
+    return None
+
+
+def _systemd_run_option_value(arguments: list[str], option: str) -> Optional[str]:
+    """The value of *option* in a ``systemd-run`` tail: ``--opt=v`` or ``--opt v``."""
+    prefix = option + "="
+    for position, token in enumerate(arguments):
+        if token.startswith(prefix):
+            return token[len(prefix):]
+        if token == option:
+            if position + 1 < len(arguments):
+                return arguments[position + 1]
+            return None
+    return None
+
+
+def _systemd_run_has_flag(arguments: list[str], flag: str) -> bool:
+    """True when *flag* appears as a standalone token in a ``systemd-run`` tail."""
+    return flag in arguments
+
+
+def _systemd_run_has_option(arguments: list[str], option: str) -> bool:
+    """True when *option* appears in a ``systemd-run`` tail, in either spelling.
+
+    ``systemd-run`` accepts ``--on-active=30`` and ``--on-active 30``. An exact-token membership
+    test misses the ``=`` form, which is the form the 2026-10-23 incident command used.
+    """
+    prefix = option + "="
+    return any(token == option or token.startswith(prefix) for token in arguments)
+
+
+def contains_systemd_run_gateway_restart(command: str) -> bool:
+    """Detect an executed ``systemd-run`` that can take the gateway down (t_1915c9a3, C1).
+
+    The lifecycle regexes (branches A–E of ``_GATEWAY_LIFECYCLE_PATTERN``) all require a VERB
+    adjacent to a GATEWAY LABEL in the same text. ``systemd-run`` defeats them in two ways:
+
+    * ``systemd-run --user --unit=hermes-gateway.service ...`` names the gateway without a verb.
+      systemd refuses to create a transient unit whose name collides with a running unit, so the
+      unit never starts — but the intent is a restart laundered through a different binary, and
+      the failure is late and opaque.
+    * ``systemd-run --user --on-active=30 --unit=gw-cycle-<ts> <script>`` is the 2026-10-23
+      incident command exactly. The unit is DEFERRED: the payload runs later, on systemd's
+      schedule, outside this process's lifetime. No verb and no gateway label appear in the
+      command text, so neither the direct regexes nor the referenced-script walk (which reads the
+      script now) can see the restart it performs.
+
+    The second shape is the dangerous one: it is a restart that outlives the turn that issued it,
+    so the gateway can be brought down by a worker whose own turn is still in flight.
+
+    Detection is execution-aware (a quoted ``systemd-run`` inside a string is not a command) and
+    mirrors ``contains_launchctl_submit_command``: a NEW unit's name is attacker-chosen, so the
+    gateway-name check cannot be the only rule. The DEFERRED rule is label-independent and catches
+    the neutral-name shape the gateway-name rule cannot see.
+
+    Scope units (``--scope``) are excluded: they are transient cgroups with no ExecStart that
+    cannot restart a service, and Hermes uses them for managed-worker isolation
+    (``gateway/session_worker_scope.py``).
+    """
+    for segment in _iter_command_segments(command):
+        arguments = _systemd_run_arguments(segment)
+        if not arguments:
+            continue
+        if _systemd_run_has_flag(arguments, _SYSTEMD_RUN_SCOPE_FLAG):
+            # A scope is a cgroup, not a service: it cannot restart the gateway, and it is how
+            # Hermes isolates managed workers. Skip it.
+            continue
+        unit = _systemd_run_option_value(arguments, "--unit")
+        if unit is None:
+            unit = _systemd_run_option_value(arguments, "-u")
+        if unit:
+            normalized = unit.strip().lower()
+            if normalized in _GATEWAY_UNIT_NAMES:
+                return True
+            # ``hermes-gateway-<profile>.service`` is a per-profile gateway unit.
+            if normalized.startswith("hermes-gateway-") and normalized.endswith(".service"):
+                return True
+        # Deferred unit: the payload runs later, outside this process and outside the
+        # referenced-script walk. A deferred unit whose name is NOT the gateway's is still the
+        # laundered-restart shape when it carries a gateway-ish name; a neutral name with a
+        # deferred timer and a payload is refused below.
+        if any(_systemd_run_has_option(arguments, option) for option in _SYSTEMD_RUN_TIMER_OPTIONS):
+            payload = _systemd_run_payload(arguments)
+            if payload:
+                return True
+    return False
+
+
+def _systemd_run_payload(arguments: list[str]) -> list[str]:
+    """The command ``systemd-run`` would execute: the tokens after the first ``--``.
+
+    ``systemd-run`` ends its own options with ``--``; without it, the first non-option token is
+    the command. Returns an empty list when no payload is present (a pure unit with no command
+    is not a restart vector on its own).
+    """
+    if "--" in arguments:
+        tail = arguments[arguments.index("--") + 1:]
+        return tail
+    value_options = _SYSTEMD_RUN_VALUE_OPTIONS
+    index = 0
+    while index < len(arguments):
+        token = arguments[index]
+        if token == "--":
+            return arguments[index + 1:]
+        if token in value_options:
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        return arguments[index:]
+    return []
 
 
 def _mask_data_sink_arguments(text: str) -> str:
@@ -768,10 +958,11 @@ def _lifecycle_command_scan_with_data_exemption(text: str) -> bool:
 
 
 def _direct_lifecycle_scan(command: str) -> bool:
-    """Pure-string direct scans: lifecycle regex (data-exempted) + submit."""
+    """Pure-string direct scans: lifecycle regex (data-exempted) + submit + systemd-run."""
     return (
         _lifecycle_command_scan_with_data_exemption(command)
         or contains_launchctl_submit_command(command)
+        or contains_systemd_run_gateway_restart(command)
     )
 
 
@@ -1216,7 +1407,8 @@ def scan_gateway_lifecycle(
         except Exception:
             # If even the data-argument masker fails, fall to raw regex + submit scan: stay total.
             return (contains_gateway_lifecycle_command(command)
-                    or contains_launchctl_submit_command(command)), None
+                    or contains_launchctl_submit_command(command)
+                    or contains_systemd_run_gateway_restart(command)), None
 
 
 def contains_gateway_lifecycle_command_or_referenced_script(

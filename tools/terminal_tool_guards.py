@@ -284,6 +284,7 @@ def gateway_lifecycle_block(
         HOST_INTERPRETER_KILL_REJECTION,
         contains_host_interpreter_kill,
         contains_launchctl_submit_command,
+        contains_systemd_run_gateway_restart,
         lifecycle_scan_root_within_budget,
         scan_gateway_lifecycle,
     )
@@ -298,6 +299,22 @@ def gateway_lifecycle_block(
             "or determine whether it is independent of Hermes. Perform authorized "
             "LaunchAgent maintenance from a separate shell outside the gateway, "
             "not by switching launchctl verbs to bypass this rejection.",
+            "error",
+        )
+    # Same shape for systemd-run (t_1915c9a3): a transient unit named after the gateway, or a
+    # DEFERRED unit whose payload runs later on systemd's schedule, is a gateway restart that
+    # outlives the turn that issued it. ``--scope`` units are exempt — they are transient
+    # cgroups for worker isolation and cannot restart a service.
+    if lifecycle_scan_root_within_budget(command) and contains_systemd_run_gateway_restart(command):
+        return _blocked_json(
+            "Blocked: systemd-run is restricted inside a supervised gateway when the "
+            "transient unit names the gateway unit, or when the unit is deferred "
+            "(--on-active/--on-calendar/--on-boot) so its payload would run later, "
+            "outside the gateway and outside this turn. A deferred restart outlives the "
+            "turn that issued it and takes the live turn down with it. "
+            "Transient --scope units (managed-worker cgroup isolation) are unaffected. "
+            "Run any authorized gateway maintenance from a separate shell outside the "
+            "running gateway.",
             "error",
         )
     guard_cwd_base = get_session_cwd(session_key)
