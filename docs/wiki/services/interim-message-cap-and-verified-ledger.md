@@ -318,3 +318,6 @@ clears the cache.
 - [[managed-worker-cgroup-isolation]] — the managed worker this outage killed.
 - `Homelab/50-Agent-Memory/Friday/2026-11-29-interim-cap-orphan-patch.md` —
   the memory card for this card.
+- `Homelab/Services/Hermes/hermes-interim-message-cap-and-verified-ledger.md` —
+  the Obsidian vault copy of this page. The repo file here is the source of
+  truth; the vault copy is what the fleet reads. Keep them in step.
