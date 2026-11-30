@@ -2,32 +2,34 @@
 
 > Wiki page for the language-server accumulation fix in the gateway's own cgroup.
 >
-> Status: **COMMITTED ON THE LIVE BRANCH `fix/gateway-outage-patches-t_1915c9a3`.
-> The heap cap is ALREADY LIVE; the key-sharing fix and the cgroup exclusion
-> need a gateway restart.**
+> Status: **ALL THREE PARTS ARE COMMITTED** on `canonical-deploy-live`:
+> the key-sharing fix and the client/heap bounds (`a7fa4d6789`), and the
+> cgroup-scope exclusion (`8d8d106e06`). **The cgroup-scope exclusion needs
+> a gateway restart to take effect for gateway-spawned servers.**
 >
-> The running gateway (pid 2244084, started 2026-11-11 13:16:31 UTC) imported
-> `agent/lsp/manager.py` and `agent/lsp/servers.py` **after** the heap-cap
-> change, so the live language servers already carry the cap — verified in
-> `/proc/<pid>/environ`:
+> The running gateway (pid 1534648, started 2026-11-28 18:09:44 UTC) imported
+> `agent/lsp/client.py` and `agent/lsp/manager.py` **before** `8d8d106e06`
+> landed, so a language server the *gateway itself* spawns still runs in the
+> gateway's cgroup. Worker-spawned servers import fresh from the tree and are
+> already in their own scope.
 >
-> ```
-> NODE_OPTIONS=--max-old-space-size=512
-> ```
+> A restart is a separate, human-gated step (see `t_33a986c1`): it tears down
+> the unit cgroup and kills in-flight workers, and it requires Bryan's
+> explicit permission.
 >
-> The **key-sharing** fix (`UNTRUSTED_SHARED_ROOT`) and the **cgroup-exclusion**
-> work (`gateway/session_worker_scope.py`) were written after that import, so
-> they are NOT active until the gateway restarts. A restart is a separate,
-> human-gated step (see `t_33a986c1`): it tears down the unit cgroup and kills
-> in-flight workers, and it requires Bryan's explicit permission.
->
-> Regression: `tests/agent/lsp/test_resource_bounds.py` -> 29 passed.
-> Cgroup isolation: `tests/gateway/test_managed_worker_cgroup_isolation.py`
-> -> 14 passed.
-> Broader suite: `tests/agent/lsp/` -> 135 passed, 10 failed — the 10 failures
-> are **pre-existing** and reproduce identically on the untouched base tree
-> (the test-only home-I-O guard refusing file I/O against the real `~/.hermes`,
-> and package-manager layout assumptions). See Operation.
+> Regression suites:
+> `tests/agent/lsp/test_resource_bounds.py` (client-count + heap bounds),
+> `tests/agent/lsp/test_cgroup_scope.py` (the scope isolation, 32 passed /
+> 1 skipped).
+> Broader suite: `tests/agent/lsp/` -> **177 passed** in an isolated copy
+> outside `~/.hermes` (145 on the base tree, +32 new, 0 regressions). Run
+> against the production `~/.hermes` the same suite reports 10 failures —
+> those are the test-only `home_io_guard.py` refusing file I/O against the
+> real home, and they reproduce identically on the untouched base tree. See
+> Operation.
+
+Obsidian mirror: `Homelab/10-Services/Services/lsp-gateway-cgroup-footprint.md`
+— the vault copy is the canonical published page and carries the same content.
 
 ## Overview
 
