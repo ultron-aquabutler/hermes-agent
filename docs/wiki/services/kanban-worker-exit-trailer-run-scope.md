@@ -13,6 +13,17 @@ run that never produced anything. The dispatcher's `crashed=N` counter is
 derived from that exit code, so the counter could be **flattered** by a stale
 trailer in the re-run case.
 
+The fix has **two halves**, and both are needed — the second one closes a path
+the first one cannot reach:
+
+| Half | Closes | Landed in |
+|---|---|---|
+| **1 — run-scoped trailer** | the run inherits the **previous run's** trailer | `a09c38a3a65` |
+| **2 — pid-scoped reap registry** | the run inherits a **recycled pid's** exit status | `8c4ece907d6` |
+
+Half 1 alone is not sufficient, because the reap registry **outranks** the log:
+when the registry has an entry for the pid, the trailer is never consulted.
+
 Written 2026-11-29 by @friday, for kanban `t_e2a2f078`.
 
 ## Overview
@@ -67,6 +78,10 @@ Two things compound it:
 | `_worker_final_output()` | `hermes_cli/kanban_db_dispatch.py` | Reads the worker's last words — now scoped to the run too |
 | `_classify_dead_worker()` / `_classify_dead_worker_exit()` | `hermes_cli/kanban_db_dispatch.py` | Book the death; now take `run_id` and `runs_before` |
 | `_reclaim_dead_workers()` | `hermes_cli/kanban_db_dispatch.py` | SELECTs `current_run_id` and counts the card's earlier runs |
+| `_spawned_worker_runs` | `hermes_cli/kanban_db_dispatch.py` | `pid -> run_id` — binds a spawned worker pid to the run it was spawned for |
+| `_remember_spawned_worker_run()` | `hermes_cli/kanban_db_dispatch.py` | Records the pid→run binding at the spawn site |
+| `_record_worker_exit()` | `hermes_cli/kanban_db_dispatch.py` | Records a reaped exit status **with** the run that owns the pid |
+| `_worker_exit_code_for_run()` | `hermes_cli/kanban_db_dispatch.py` | Uses a reaped status only if the pid is **this run's** worker |
 | `HERMES_KANBAN_RUN_ID` | spawn environment | The run id the dispatcher exported for the worker |
 | `managed_run_exit_code()` | `hermes_cli/kanban_owner_recovery.py` | A managed run's authority-recorded exit — already exact-run scoped |
 
@@ -121,8 +136,36 @@ than on no run.
 * **Managed runs are untouched.** `managed_run_exit_code()` already joins
   through `tasks.current_run_id` and validates the claim lock and PID, so its
   exit code is exact-run scoped. It remains authoritative and takes precedence.
-* **The reap registry is untouched.** `_recent_worker_exits` still short-circuits
-  the lookup for children of the sweep process.
+* **A pid the dispatcher knows nothing about keeps the legacy behaviour.**
+  The registry is the only evidence there is for such a pid; refusing it would
+  lose a real exit code for no gain.
+
+### The reap registry — the second half
+
+`_recent_worker_exits` is keyed by **bare pid**. The gateway reaps **every**
+child it ever had (`waitpid(-1)`), Linux **recycles** pids, and the registry's
+"duplicate pids overwrite (latest wins)" rule means a recycled pid inherits
+whatever status an earlier, unrelated child left behind.
+
+Booked as this run's verdict, that foreign `rc=0` is the same false-success
+half 1 exists to prevent — and it **silences** the run-scoped trailer, because
+the registry outranks the log. Half 1 cannot reach it.
+
+Measured on the `homelab` board (t_ee502c27, 2026-11-30): run 62994 wrote
+`rc=1 run=62994` and was booked `exit_code=0` / `protocol_violation`, while run
+62995 one tick later wrote `rc=1 run=62995` and was booked `exit_code=1` /
+`crashed`. Both runs carried the same worker output.
+
+The fix binds each spawned worker pid to the run it was spawned for
+(`_spawned_worker_runs`) and records that run id alongside the reaped exit
+status. A status whose owner run differs from the run being classified is
+reported as `unknown`, so the caller falls back to the run-scoped trailer.
+
+| Situation | Result |
+|---|---|
+| The pid is **this run's** worker | its own exit status is used |
+| The pid belongs to a **different** run (recycled) | `unknown` — the trailer is consulted instead |
+| The dispatcher knows **nothing** about the pid | legacy behaviour — the registry is the only evidence |
 
 ### The output slice
 
@@ -142,7 +185,9 @@ Both behaviours are automatic. No operator action is required.
 
 The dispatcher needs a **gateway restart** to pick up the change — the gateway
 executes from the working tree and keeps the old code in memory until it
-restarts:
+restarts. **Both halves need it**: half 1 changed the reader and the writer,
+half 2 changed the registry and the classifier. A gateway running half 1 only
+still books a recycled pid's `rc=0`.
 
 ```bash
 systemctl --user show hermes-gateway.service -p ActiveState
@@ -154,6 +199,18 @@ To confirm the running gateway actually loaded the fix:
 cd /home/serveradmin/.hermes/hermes-agent
 git log -1 --format='%h %s'
 ```
+
+To confirm the **running process** is not older than that commit (a merge alone
+does not activate code):
+
+```bash
+systemctl --user show hermes-gateway.service \
+  -p ExecMainStartTimestamp -p MainPID
+git log -1 --format=%cI 8c4ece907d6
+```
+
+If the service's start timestamp is **earlier** than the commit's, the fix is on
+disk but **not live**.
 
 To see whether a card's log holds stamped trailers (post-fix workers) or only
 unstamped ones (pre-fix workers):
@@ -231,6 +288,33 @@ so the workers run the fixed code.
 flattered by a stale trailer in the re-run case. After it, the counter reflects
 each run's own trailer — but only for cards whose worker wrote one.
 
+### A run is booked `protocol_violation` but its own trailer says `rc=1`
+
+That was the **second half** of the defect: the run's own trailer was correct,
+but the reap registry held a **recycled pid's** exit status — a clean `rc=0`
+from an earlier, unrelated child — and the registry outranks the log. Half 1
+(run-scoped trailer) could not reach this path; half 2 binds the pid to the run
+that owns it, so a foreign status is reported as `unknown` and the trailer is
+consulted instead.
+
+Check whether the pid was recycled:
+
+```bash
+sqlite3 -header -column \
+  "file:/home/serveradmin/.hermes/kanban/boards/homelab/kanban.db?mode=ro" \
+  "SELECT id, outcome, metadata FROM task_runs
+     WHERE task_id = '<task_id>' ORDER BY id DESC LIMIT 5;"
+```
+
+Each run's `metadata.exit_code` must now match the trailer carrying **that
+run's** `run=` id — never a status inherited from a recycled pid.
+
+### A run that genuinely died is now booked `crashed` instead of `clean`
+
+That is both halves working. A run with no trailer of its own and no exit
+status of its own has **no** evidence — and the honest booking for it is a
+crash, not a clean exit inherited from a neighbour.
+
 ## Dependencies
 
 - `hermes_cli/quiet_single_query.py` — the trailer format and the quiet
@@ -261,5 +345,6 @@ each run's own trailer — but only for cards whose worker wrote one.
 
 | Date | Change | Commit |
 |---|---|---|
+| 2026-11-30 | **Second half of the fix landed.** The reap registry is now run-scoped: `_spawned_worker_runs` binds each spawned worker pid to the run it was spawned for, `_record_worker_exit()` stores that run id alongside the reaped exit status, and `_worker_exit_code_for_run()` uses a status only when the pid is the run being classified. A recycled pid's foreign `rc=0` is reported as `unknown`, so the run-scoped trailer is consulted instead. This closes the false-success path the run-scoped trailer could **not** reach, because the registry outranks the log. Page extended to document it. | `8c4ece907d6` |
 | 2026-11-30 | **Page committed** to `docs/wiki/services/kanban-worker-exit-trailer-run-scope.md` in the `hermes-agent` repo — the page had been written and published to the vault but never committed, so the repo copy was missing while the vault copy existed. Content unchanged from the vault copy at `Homelab/10-Services/Kanban/kanban-worker-exit-trailer-run-scope.md`. Adds no code. | `53cee826f9` |
 | 2026-11-29 | Worker exit trailers are stamped with their run id (`[kanban-worker-exit] rc=<code> run=<id>`) and `_worker_log_exit_code()` matches only the trailer belonging to the run being classified. A run that left no trailer of its own is booked as a plain crash instead of inheriting an earlier run's `rc=0`; the worker's output slice is scoped the same way. Unstamped (legacy) trailers are still honoured on a card's first run, and refused on a re-run where they cannot be attributed. Fixes the false-success path behind the 2026-11-29 crash-loop investigation (runs 41322/41338/41360/43754). | `t_e2a2f078` |

@@ -319,15 +319,30 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
 
 # Bounded registry of recently-reaped worker exits, filled by the reap loop in
 # ``dispatch_once`` and read by ``detect_crashed_workers`` to classify a dead-pid
-# task. Entry: ``pid -> (raw_wait_status, reaped_at_epoch)``; raw status kept so
-# both WIFEXITED/WEXITSTATUS and WIFSIGNALED can be consulted. Trimmed by age
-# plus a total size cap. Process-local by nature (``waitpid`` only reaps our own
-# children): a per-tick ``hermes kanban dispatch`` process finds it empty, so
+# task. Entry: ``pid -> (raw_wait_status, reaped_at_epoch, run_id)``; raw status
+# kept so both WIFEXITED/WEXITSTATUS and WIFSIGNALED can be consulted. Trimmed by
+# age plus a total size cap. Process-local by nature (``waitpid`` only reaps our
+# own children): a per-tick ``hermes kanban dispatch`` process finds it empty, so
 # ``_classify_dead_worker_exit`` falls back to the exit trailer the worker
 # leaves in its own log (``KANBAN_WORKER_EXIT_TRAILER``).
+#
+# The ``run_id`` is what makes the entry ATTRIBUTABLE. A bare pid is not: the
+# gateway reaps EVERY child it ever had (``waitpid(-1)``), Linux recycles pids,
+# and the registry's "duplicate pids overwrite (latest wins)" rule means a
+# recycled pid inherits whatever status an earlier, unrelated child left behind.
+# Booked as this run's verdict, that foreign ``rc=0`` is the very false-success
+# the run-scoped trailer exists to prevent -- so an entry that cannot be tied to
+# THIS run is not used as this run's exit code (see ``_classify_worker_exit``).
 _RECENT_WORKER_EXIT_TTL_SECONDS = 600
 _RECENT_WORKER_EXITS_MAX = 4096
-_recent_worker_exits: dict[int, tuple[int, float]] = {}
+_recent_worker_exits: dict[int, tuple[int, float, Optional[int]]] = {}
+
+# The run each worker pid was spawned for: ``pid -> run_id``. This is what binds a
+# reaped exit status to the run that owns it, so a pid that was recycled (or a
+# child the gateway reaped that was never a Kanban worker at all) cannot be
+# booked as another run's verdict. Bounded like the registry it feeds.
+_SPAWNED_WORKER_RUNS_MAX = 4096
+_spawned_worker_runs: dict[int, int] = {}
 
 # Windows has no ``waitpid(-1)``: a child's exit code is only recoverable
 # through a live handle, so ``_default_spawn`` parks each worker's ``Popen``
@@ -340,15 +355,36 @@ def _wait_status_from_returncode(returncode: int) -> int:
     return (int(returncode) & 0xFF) << 8
 
 
-def _record_worker_exit(pid: int, raw_status: int) -> None:
-    """Record a reaped child's exit status; duplicate pids overwrite (latest wins)."""
+def _remember_spawned_worker_run(pid: int, run_id: Optional[int]) -> None:
+    """Bind a spawned worker pid to the run it was spawned for.
+
+    The reap registry is keyed by pid, and pids are recycled: without this map a
+    later run whose pid was already reaped for an earlier, unrelated child would
+    inherit that child's exit status -- including a clean ``rc=0`` that flatters
+    the ``crashed=N`` counter. With it, an exit status only speaks for the run
+    that owns the pid.
+    """
+    if not pid or pid <= 0 or run_id is None:
+        return
+    _spawned_worker_runs[int(pid)] = int(run_id)
+    if len(_spawned_worker_runs) > _SPAWNED_WORKER_RUNS_MAX:
+        for _pid in list(_spawned_worker_runs)[: len(_spawned_worker_runs) // 2]:
+            _spawned_worker_runs.pop(_pid, None)
+
+
+def _record_worker_exit(pid: int, raw_status: int, run_id: Optional[int] = None) -> None:
+    """Record a reaped child's exit status; duplicate pids overwrite (latest wins).
+
+    ``run_id`` is the run the child was spawned for, so a later reader can tell
+    THIS run's exit status from a foreign one that happens to share the pid.
+    """
     if not pid or pid <= 0:
         return
     now = time.time()
-    _recent_worker_exits[int(pid)] = (int(raw_status), now)
+    _recent_worker_exits[int(pid)] = (int(raw_status), now, run_id)
     if len(_recent_worker_exits) > _RECENT_WORKER_EXITS_MAX // 2:
         cutoff = now - _RECENT_WORKER_EXIT_TTL_SECONDS
-        for _pid in [p for p, (_s, t) in _recent_worker_exits.items() if t < cutoff]:
+        for _pid in [p for p, (_s, t, _r) in _recent_worker_exits.items() if t < cutoff]:
             _recent_worker_exits.pop(_pid, None)
     if len(_recent_worker_exits) > _RECENT_WORKER_EXITS_MAX:
         # Drop oldest half.
@@ -362,11 +398,16 @@ def _classify_worker_exit(pid: int) -> tuple[str, Optional[int]]:
     still ``running`` = protocol violation), ``rate_limited``
     (``KANBAN_RATE_LIMIT_EXIT_CODE``, never counts as a failure),
     ``nonzero_exit``, ``signaled`` (``code`` is the signal), ``unknown`` (pid
-    not in the reap registry; ``code`` None)."""
+    not in the reap registry; ``code`` None).
+
+    The entry speaks for a run ONLY when the dispatcher knows that pid IS this
+    run's worker -- see ``_worker_exit_code_for_run``, which applies that check
+    before the status is used.
+    """
     entry = _recent_worker_exits.get(int(pid))
     if entry is None:
         return ("unknown", None)
-    raw, _ = entry
+    raw, _reaped_at, _entry_run = entry
     # Bit-level POSIX wait-status decode instead of os.WIFEXITED/WEXITSTATUS/
     # WIFSIGNALED/WTERMSIG: those helpers do not exist on Windows, where the
     # registry is fed by reap_worker_zombies' Popen poll. Low 7 bits = signal
@@ -378,6 +419,43 @@ def _classify_worker_exit(pid: int) -> tuple[str, Optional[int]]:
     if signal_number != 0x7F:
         return ("signaled", signal_number)
     return ("unknown", None)
+
+
+def _worker_exit_code_for_run(pid: int, run_id: Optional[int]) -> tuple[str, Optional[int]]:
+    """``(kind, code)`` for a reaped pid, but only if the pid is THIS run's worker.
+
+    The reap registry is keyed by BARE pid: the gateway reaps every child it
+    ever had (``waitpid(-1)``), Linux recycles pids, and "duplicate pids
+    overwrite (latest wins)" means a recycled pid inherits an earlier, unrelated
+    child's exit status. Booked as this run's verdict, a foreign ``rc=0`` is a
+    false success -- and it SILENCES the run-scoped trailer, because the
+    registry outranks the log.
+
+    So a pid the dispatcher knows belongs to a DIFFERENT run is not this run's
+    exit code: it is reported as ``unknown`` and the caller falls back to the
+    run-scoped trailer. A pid the dispatcher knows nothing about keeps the
+    legacy behaviour -- the registry is the only evidence there is, and refusing
+    it would lose a real exit code.
+
+    Measured on the homelab board (t_ee502c27, 2026-11-30): run 62994 wrote
+    ``rc=1 run=62994`` and was booked ``exit_code=0`` / ``protocol_violation``,
+    while run 62995 one tick later wrote ``rc=1 run=62995`` and was booked
+    ``exit_code=1`` / ``crashed``. Both runs carried the same worker output.
+    """
+    kind, code = _classify_worker_exit(pid)
+    if kind == "unknown" or run_id is None:
+        return kind, code
+    owner_run = _spawned_worker_runs.get(int(pid))
+    if owner_run is None:
+        # The dispatcher may not have spawned this pid itself (it reaps every
+        # child it ever had); fall back to the run the entry was recorded for.
+        entry = _recent_worker_exits.get(int(pid))
+        owner_run = entry[2] if entry else None
+    if owner_run is not None and int(owner_run) != int(run_id):
+        # The pid belongs to a DIFFERENT run: it was recycled, so this status is
+        # not this run's exit code.
+        return ("unknown", None)
+    return kind, code
 
 
 def _exit_code_kind(code: int) -> tuple[str, int]:
@@ -470,14 +548,19 @@ def reap_worker_zombies() -> list[int]:
     """Reap exited workers without blocking; returns reaped PIDs. POSIX reaps
     every child via ``waitpid(-1)``; Windows polls the ``Popen`` handles
     parked by ``_default_spawn`` (the only way to learn a child's exit code
-    there), so the rate-limit sentinel exit is classified on both hosts."""
+    there), so the rate-limit sentinel exit is classified on both hosts.
+
+    The reaped pid is recorded against the run it was spawned for, so a later
+    reader can tell this run's exit status from a foreign child that happens to
+    share the pid (``waitpid(-1)`` reaps EVERY child, and pids are recycled)."""
     reaped: list[int] = []
     if _kb._IS_WINDOWS:
         for pid, proc in list(_live_worker_procs.items()):
             returncode = proc.poll()
             if returncode is None:
                 continue
-            _record_worker_exit(pid, _wait_status_from_returncode(returncode))
+            _record_worker_exit(pid, _wait_status_from_returncode(returncode),
+                                _spawned_worker_runs.get(pid))
             _live_worker_procs.pop(pid, None)
             reaped.append(pid)
         return reaped
@@ -489,7 +572,7 @@ def reap_worker_zombies() -> list[int]:
                 break
             if pid == 0:
                 break
-            _record_worker_exit(pid, status)
+            _record_worker_exit(pid, status, _spawned_worker_runs.get(pid))
             reaped.append(pid)
     except Exception:
         pass
@@ -1871,7 +1954,7 @@ def _classify_dead_worker_exit(
     -- and the trailer it leaves is matched by RUN, so a re-run cannot inherit the previous
     run's ``rc=0``.
     """
-    kind, code = _classify_worker_exit(pid)
+    kind, code = _worker_exit_code_for_run(pid, run_id)
     if exit_code is not None:
         kind, code = _exit_code_kind(int(exit_code))
     elif kind == "unknown" and task_id:
@@ -2523,6 +2606,9 @@ def adopt_worker_pid(conn: sqlite3.Connection, task_id: str, run_id: int, pid: i
                          (int(pid), started_at, int(run_id)))
             _kb._append_event(conn, task_id, "worker_registered", {"pid": int(pid), "started_at": started_at},
                               run_id=int(run_id))
+    # The worker filled in its own pid: bind it to this run so a reaped exit
+    # status is attributed to the right run.
+    _remember_spawned_worker_run(int(pid), int(run_id))
     return True
 
 
@@ -3387,6 +3473,9 @@ def _dispatch_lane_task(
         pid = _call_spawn_fn(spawn_fn if spawn_fn is not None else _default_spawn, claimed, str(workspace), board)
         if pid:
             _set_worker_pid(conn, claimed.id, int(pid), run_id=claimed.current_run_id, claim_lock=claimed.claim_lock)
+            # Remember which run this pid belongs to, so a reaped exit status can
+            # be attributed to it instead of to a recycled pid.
+            _remember_spawned_worker_run(int(pid), claimed.current_run_id)
         # Fires AFTER the PID (when reported) is durably persisted. Best-effort.
         _kb._fire_worker_spawned_hook(conn, claimed, str(workspace), pid, board=board)
         # consecutive_failures is deliberately NOT reset here: resetting on

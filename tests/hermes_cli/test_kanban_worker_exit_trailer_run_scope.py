@@ -13,7 +13,10 @@ These tests pin the run-scoped behaviour:
   A2  a re-run whose predecessor wrote ``rc=0`` is NOT booked ``rc=0``;
   A3  a re-run that succeeds reports ITS OWN exit code, never the first run's;
   A4  legacy (unstamped) trailers still work when the log holds no stamped trailer;
-  A5  the worker's last output is sliced to the run that wrote it.
+  A5  the worker's last output is sliced to the run that wrote it;
+  B1  a reaped exit status is used only for the run that owns the pid;
+  B2  a FOREIGN run's reaped exit status cannot book a clean ``rc=0``;
+  B3  a reaped exit status for THIS run still books its own code.
 """
 
 from __future__ import annotations
@@ -42,6 +45,7 @@ def kanban_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
     monkeypatch.setattr(kb, "_pid_alive", lambda _pid: False)
     kbd._recent_worker_exits.clear()
+    kbd._spawned_worker_runs.clear()
     kb.init_db()
     return home
 
@@ -51,8 +55,7 @@ def _write_log(tid: str, *lines: str) -> None:
     log = kb.worker_log_path(tid)
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "a", encoding="utf-8") as f:
-        for line in lines:
-            f.write(line + "\n")
+        f.writelines(line + "\n" for line in lines)
 
 
 def _current_run_id(conn, tid: str) -> int:
@@ -288,3 +291,106 @@ def test_the_trailer_without_a_run_id_stays_legacy_shaped(monkeypatch, capsys):
     err = capsys.readouterr().err
     assert f"{KANBAN_WORKER_EXIT_TRAILER}1" in err
     assert " run=" not in err
+
+
+# --- the reap registry ------------------------------------------------------
+#
+# The reap registry is keyed by BARE PID: the gateway reaps every child it ever
+# had (``waitpid(-1)``), Linux recycles pids, and "duplicate pids overwrite
+# (latest wins)" means a recycled pid inherits an earlier child's exit status.
+# Booked as this run's verdict, a foreign ``rc=0`` is a false success -- and it
+# SILENCES the run-scoped trailer, because the registry outranks the log.
+#
+# Measured on the homelab board (t_ee502c27, 2026-11-30): run 62994 wrote
+# ``rc=1 run=62994`` and was booked ``exit_code=0`` / ``protocol_violation``,
+# while run 62995 one tick later wrote ``rc=1 run=62995`` and was booked
+# ``exit_code=1`` / ``crashed``. Both runs carried the same worker output.
+
+
+def test_a_reaped_status_is_used_only_for_the_run_that_owns_the_pid(kanban_home):
+    """B1: a reaped exit status speaks for the run that owns the pid, and no other."""
+    kbd._remember_spawned_worker_run(41001, 900)
+    kbd._record_worker_exit(41001, 0 << 8, 900)
+
+    # The run that owns the pid gets the status.
+    assert kbd._worker_exit_code_for_run(41001, 900) == ("clean_exit", 0)
+    # A DIFFERENT run does not: the pid was recycled, so this is not its verdict.
+    assert kbd._worker_exit_code_for_run(41001, 901) == ("unknown", None)
+
+
+def test_a_foreign_runs_clean_exit_cannot_book_this_run_as_a_success(kanban_home):
+    """B2: another run's reaped ``rc=0`` must not book this run as a clean exit.
+
+    The gateway reaps every child it ever had, so the registry can hold a pid's
+    exit status for a run that is not the one being classified. The booking that
+    follows must come from THIS run's own trailer (here ``rc=1``), never from the
+    foreign ``rc=0``.
+    """
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="t", assignee="a")
+        run_id = _claim_running(conn, tid, 41002)
+        _write_log(tid, "this run's own output", worker_exit_trailer(1, run_id=str(run_id)))
+
+        # A foreign child that happened to own this pid exited cleanly.
+        kbd._record_worker_exit(41002, 0 << 8, 12345)
+
+        kbd.detect_crashed_workers(conn)
+
+        run = _latest_run(conn, tid)
+        metadata = kb._json_dict(run["metadata"])
+        # NOT the foreign rc=0 -- the run's own trailer says rc=1.
+        assert metadata.get("exit_code") == 1
+        assert metadata.get("protocol_violation") is not True
+        assert run["outcome"] == "crashed"
+
+
+def test_this_runs_own_reaped_status_still_books_its_code(kanban_home):
+    """B3: the fix does not blind the registry -- THIS run's status still books."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="t", assignee="a")
+        run_id = _claim_running(conn, tid, 41003)
+
+        # This run's own worker exited with the rate-limit sentinel.
+        kbd._remember_spawned_worker_run(41003, run_id)
+        kbd._record_worker_exit(41003, kb.KANBAN_RATE_LIMIT_EXIT_CODE << 8, run_id)
+
+        crashed = kbd.detect_crashed_workers(conn)
+
+        metadata = kb._json_dict(_latest_run(conn, tid)["metadata"])
+        assert metadata.get("exit_code") == kb.KANBAN_RATE_LIMIT_EXIT_CODE
+        # A rate-limited requeue is not a crash.
+        assert tid not in crashed
+
+
+def test_an_unattributed_reaped_status_keeps_the_legacy_behaviour(kanban_home):
+    """B1: a pid the dispatcher knows NOTHING about keeps the legacy behaviour.
+
+    A pid that was never bound to a run is not evidence of a collision -- the
+    registry is the only exit evidence there is for it, and refusing it would
+    lose a real exit code for no gain. The run-scoped trailer still wins over a
+    stale trailer, so the false-success path stays closed.
+    """
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="t", assignee="a")
+        run_id = _claim_running(conn, tid, 41004)
+        _write_log(tid, "this run's own output", worker_exit_trailer(1, run_id=str(run_id)))
+
+        # A child that was never a Kanban worker: no run id recorded.
+        kbd._record_worker_exit(41004, 0 << 8)
+
+        kbd.detect_crashed_workers(conn)
+
+        metadata = kb._json_dict(_latest_run(conn, tid)["metadata"])
+        # The registry is honoured for a pid with no known owner -- legacy.
+        assert metadata.get("exit_code") == 0
+        assert metadata.get("protocol_violation") is True
+
+
+def test_a_spawned_pid_is_bound_to_its_run(kanban_home):
+    """B1: the spawn site binds the pid to the run it was spawned for."""
+    kbd._remember_spawned_worker_run(41005, 555)
+    assert kbd._spawned_worker_runs[41005] == 555
+
+    # A pid with no run is not bound: it cannot vouch for anyone's verdict.
+    kbd._remember_spawned_worker_run(41006, None)
+    assert 41006 not in kbd._spawned_worker_runs
