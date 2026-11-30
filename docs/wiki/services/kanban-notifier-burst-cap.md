@@ -287,6 +287,19 @@ The guarantees the controller provides:
   in exactly one notice — the controller reshapes delivery, it does not drop
   events.
 
+Two subtleties that bite people auditing this subsystem:
+
+- **The cap keys on event *classes*, not event names.** Grepping
+  `kanban_watchers_notifier.py` for the literal string `quota_parked` and
+  finding zero is a **false negative**: the cap is keyed on
+  `FAILURE_KINDS = {gave_up, crashed, timed_out}`. A park never reaches the
+  cap because it is not a failure class, not because the cap filters it by
+  name.
+- **`rebuild()` re-renders a notice when its member set changes, which
+  produces a *new* fingerprint — so a rebuilt notice bypasses its own dedup.**
+  That is by design (the text genuinely changed), but it is why "I already
+  reported this" reasoning does not hold across a rebuild.
+
 ### Which events notify at all
 
 `gateway/kanban_watchers_notifier.py` defines:
