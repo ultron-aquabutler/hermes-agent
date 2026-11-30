@@ -205,6 +205,7 @@ class LSPService:
         trusted_workspaces: Any = None,
         max_server_heap_mb: int = 0,
         max_clients: int = 0,
+        scope_memory_max_mb: int = 0,
     ) -> None:
         self._enabled = enabled
         self._wait_mode = wait_mode if wait_mode in {"document", "full"} else "document"
@@ -222,6 +223,8 @@ class LSPService:
         self._max_server_heap_mb = max(0, int(max_server_heap_mb or 0))
         # Maximum number of LIVE language-server processes; 0 = unlimited.
         self._max_clients = max(0, int(max_clients or 0))
+        # MemoryMax (MiB) of the transient scope each language server runs in; 0 = the module default.
+        self._scope_memory_max_mb = max(0, int(scope_memory_max_mb or 0))
         # ``None`` = misconfigured → fail closed (every root excluded) until the user fixes the key: a
         # bare string here means "exclude that workspace", and excluding nothing would re-pay the stall it
         # was meant to avoid.
@@ -290,6 +293,7 @@ class LSPService:
             trusted_workspaces=lsp_cfg.get("trusted_workspaces"),
             max_server_heap_mb=_int_or(lsp_cfg.get("max_server_heap_mb"), 0),
             max_clients=_int_or(lsp_cfg.get("max_clients"), 0),
+            scope_memory_max_mb=_int_or(lsp_cfg.get("scope_memory_max_mb"), 0),
         )
 
     def _server_for(self, file_path: str) -> Optional[ServerDef]:
@@ -730,6 +734,8 @@ class LSPService:
             server_id=srv.server_id, workspace_root=spec.workspace_root, command=spec.command, env=spec.env,
             cwd=spec.cwd, initialization_options=spec.initialization_options,
             seed_diagnostics_on_first_push=spec.seed_diagnostics_on_first_push or srv.seed_first_push,
+            scope_memory_max_mb=self._scope_memory_max_mb,
+            max_lsp_clients=self._max_clients or 2,
         )
         try:
             await client.start()

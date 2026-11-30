@@ -209,6 +209,80 @@ The heap cap makes a pathological server **fail** (V8 aborts) instead of
 eating the gateway. A language server that dies is restarted on demand; a
 gateway that dies takes the fleet's control plane with it.
 
+### The servers now run OUT of the gateway's cgroup (added 2026-11-29)
+
+The two bounds above limit *how big* the damage can be, but they do not change
+**where** the memory is charged. A language server spawned as a plain child of
+the gateway inherits the gateway's service cgroup, so its memory counts against
+the gateway's `memory.high` / `memory.max` — the messaging control plane's
+budget, not the language server's.
+
+`agent/lsp/cgroup.py` closes that gap. Each server is now started through a
+`systemd-run --user --scope` transient unit:
+
+```
+/user.slice/user-1000.slice/user@1000.service/app.slice/hermes-lsp-<server>-<root>-<hash>.scope
+```
+
+That scope carries its own `MemoryMax`, so:
+
+* the gateway's `memory.high` / `memory.max` budget is spent on **gateway state
+  only** — a language server's footprint no longer reaches it at all;
+* a runaway index is killed by **its own unit's** limit instead of pushing the
+  gateway into reclaim.
+
+Verified live by exercising the **real** `LSPClient._spawn()` path (not a
+hand-built probe): the server lands in its own scope, the ceiling is enforced
+exactly, and the gateway's `cgroup.procs` no longer lists it.
+
+```
+spawned pid=2340906
+stdout: 'GOT:hello'                                            <- stdio IS proxied
+stdout: 'SELF=2340906'                                         <- proc.pid IS the server
+stdout: '0::.../app.slice/hermes-lsp-server-serveradmin-5a035b34.scope'
+scope memory.max     = 734003200    <- exactly the 700 MiB ceiling requested
+scope memory.current = 782336        <- charged to the SCOPE, not the gateway
+hermes-lsp units visible: hermes-lsp-server-serveradmin-5a035b34.scope
+PASS: the real spawn path put the server in its own hermes-lsp scope
+```
+
+`systemd-run --scope` **EXECs** the command, so `proc.pid` is the server
+itself — there is no launcher process in between, and the kill path
+(`kill_process_tree`) reaches the real server.
+
+The scope name is prefixed `hermes-lsp-` so an operator can find a live server
+with `systemctl --user list-units --type=scope | grep hermes-lsp`. `--collect`
+makes the scope self-clean when the server exits — verified: after the server
+dies, both the systemd unit and its cgroup directory are gone, with no
+orphaned process.
+
+**Every step degrades safely.** If the process is not inside the gateway's
+cgroup, if `systemd-run` is missing, if the user bus is unavailable, or if the
+scope cannot be created, the server is spawned **unscoped** — exactly the
+previous behaviour. A language server that cannot run is a far worse outcome
+than one that runs unisolated.
+
+The predicate that decides is `cgroup.shares_gateway_cgroup()`: it compares
+`/proc/self/cgroup` against the *live* unit's `ControlGroup`, so it answers
+"am I inside the gateway's memory budget?" — the question that actually
+matters. A process already in its own scope answers no and is left alone.
+
+| Key | Default | Effect |
+|---|---|---|
+| `lsp.scope_memory_max_mb` | `0` (derive) | `MemoryMax` (MiB) of the transient scope each server runs in. `0` = **derive** from the shared host budget (see below); a non-zero value is an explicit operator override, still clamped to the host budget. |
+
+The ceiling is never a hardcoded number. With the shipped `0`:
+
+1. an explicit `lsp.scope_memory_max_mb` wins (still clamped to the host
+   budget), else
+2. the ceiling is derived from `hermes_cli/memory_budget.py` — the SAME module
+   that sizes worker scopes — so it moves with the host's RAM rather than
+   drifting from the real budget.
+
+Only if the host's RAM cannot be determined at all does the code fall back to
+`DEFAULT_SCOPE_MEMORY_MAX_MB` (1024 MiB). That is a last resort for a host
+that cannot report its RAM, not the normal path.
+
 ### The measured before/after (2026-11-11, this card)
 
 The key fix was measured against the OLD key shape
@@ -303,6 +377,43 @@ done
 profile at once (one per root). **After the fix and a gateway restart** it
 shows at most one pyright per profile.
 
+### Confirm the servers are running in their OWN scope, not the gateway's
+
+After the cgroup-exclusion change, a language server started by the gateway
+should **not** be in `hermes-gateway.service`. Check both sides:
+
+```bash
+C=/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/hermes-gateway.service
+echo "--- inside the gateway cgroup ---"
+for p in $(cat "$C/cgroup.procs"); do
+  grep -qa 'langserver' "/proc/$p/cmdline" 2>/dev/null && echo "pid=$p STILL IN THE GATEWAY"
+done
+echo "--- in their own scopes ---"
+systemctl --user list-units --type=scope --all | grep hermes-lsp
+```
+
+Expected on a fixed gateway: **no** "STILL IN THE GATEWAY" lines, and any live
+server listed under a `hermes-lsp-*.scope` unit.
+
+To confirm the scope's own ceiling is in force:
+
+```bash
+S=$(systemctl --user list-units --type=scope --all --no-legend \
+      | grep hermes-lsp | awk '{print $1}' | head -1)
+cat "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/${S}.scope/memory.max"
+```
+
+Expected with the shipped default (`0` = derive): `1468006400` (1400 MiB) on
+this host. The ceiling is `MEMORY_GUARD_MB_PER_WORKER` (1400 — the measured
+language-server footprint) clamped by the host-wide budget term, so it moves
+with the host's RAM instead of being a hardcoded number. Compute the expected
+value with:
+
+```bash
+python3 -c "from agent.lsp.cgroup import lsp_scope_memory_max_bytes; \
+print(lsp_scope_memory_max_bytes(max_lsp_clients=2))"
+```
+
 ### Watch the gateway's memory headroom and throttle rate
 
 ```bash
@@ -369,8 +480,9 @@ regressions from this page's change; confirm with the stash-and-rerun above.
 |---|---|---|
 | `lsp.max_server_heap_mb` | `512` | V8 heap ceiling (MiB) for node-based language servers. `0` disables. A user-set `--max-old-space-size` in `lsp.servers.<id>.env` wins. |
 | `lsp.max_clients` | `2` | Maximum live language-server processes per Hermes process. `0` = unlimited (the pre-2026-11-11 behaviour). |
+| `lsp.scope_memory_max_mb` | `0` (derive) | `MemoryMax` (MiB) of the transient `systemd-run --user --scope` unit each server runs in. `0` = derive from the shared host budget. |
 
-Both are **resource** bounds. Neither relaxes workspace trust.
+All three are **resource** bounds. None relaxes workspace trust.
 
 The `lsp.enabled`, `lsp.idle_timeout`, `lsp.exclude_roots` and
 `lsp.trusted_workspaces` keys are unchanged by this work.
@@ -449,8 +561,47 @@ second root needs the *project's* venv (not the operator's), that root must be
 **trusted** — add it to `lsp.trusted_workspaces`, and it gets its own
 trust-pinned client.
 
+### Symptom: a language server is STILL in the gateway cgroup
+
+The scope did not apply. It degrades to an unscoped spawn by design, so this is
+never a hard failure — it just means the server is still charged to the
+gateway's budget. Diagnose in this order:
+
+```bash
+# 1. Is the gateway's own cgroup path readable? (the predicate needs it)
+systemctl --user show hermes-gateway.service -p ControlGroup --value
+
+# 2. Is systemd-run present AND is the user bus reachable?
+which systemd-run
+ls -l /run/user/$(id -u)/bus
+
+# 3. Can a scope actually be created?
+systemd-run --user --scope --quiet --collect -- /bin/sh -c 'cat /proc/self/cgroup'
+```
+
+Common causes:
+
+- **The gateway is a system-level unit** without the login session's
+  `XDG_RUNTIME_DIR` / `DBUS_SESSION_BUS_ADDRESS`. `cgroup.scope_env()` derives
+  them from `/run/user/<uid>` when the bus socket is owned by the uid; if the
+  gateway runs as a different `User=`, the scope cannot be created and the
+  server runs unscoped.
+- **`systemd-run --user --scope` is unavailable** (no user bus in a container,
+  or systemd too old). The probe caches the verdict for 30 s.
+- **The server was spawned before this change** — the gateway imported
+  `agent/lsp/client.py` before the edit. Restart the gateway (human-gated,
+  `t_33a986c1`) and re-check.
+
+A language server in the gateway cgroup is a *reduced* isolation, not a broken
+one: `lsp.max_clients` and `lsp.max_server_heap_mb` still bound it. The
+difference is that the server's memory still reaches the gateway's budget.
+
 ## Dependencies
 
+- `agent/lsp/cgroup.py` — `scoped_command`, `shares_gateway_cgroup`,
+  `scope_env`, `scope_suffix`; the scope argv and its `MemoryMax`.
+- `agent/lsp/client.py` — `_spawn` (routes the server through the scope) and
+  `_scope_memory_max_mb`.
 - `agent/lsp/manager.py` — `_client_key`, `UNTRUSTED_SHARED_ROOT`,
   `_live_key`, `_get_or_spawn`, `_enforce_client_cap`.
 - `agent/lsp/servers.py` — `UNTRUSTED_SAFE_SERVERS`, `_spawn_pyright`
@@ -458,11 +609,16 @@ trust-pinned client.
 - `agent/lsp/workspace.py` — `operator_workspace_roots` (the no-anchor rule
   that makes every worker root untrusted).
 - `agent/lsp/eventlog.py` — the spawn/reap/release log lines.
-- `hermes_cli/config_defaults.py` — the `lsp.max_server_heap_mb` and
-  `lsp.max_clients` defaults.
+- `hermes_cli/config_defaults.py` — the `lsp.max_server_heap_mb`,
+  `lsp.max_clients` and `lsp.scope_memory_max_mb` defaults.
+- `tools/process_registry.py` — the sibling scope machinery for terminal
+  commands; `agent/lsp/cgroup.py` follows the same shape.
 - `gateway/shutdown_watchdog.py` — the liveness watchdog that the memory
   pressure trips.
-- `tests/agent/lsp/test_resource_bounds.py` — the regression suite.
+- `tests/agent/lsp/test_resource_bounds.py` — the regression suite for the
+  client-count and heap bounds.
+- `tests/agent/lsp/test_cgroup_scope.py` — the regression suite for the scope
+  isolation.
 
 ## See Also
 
@@ -473,9 +629,9 @@ trust-pinned client.
   consequence is the gateway killing itself.
 - `docs/wiki/services/duplicate-tool-call-ids.md` — the other live-branch wiki
   page.
-- `t_6b5fe961` — moves workers and their language servers **out of** the
-  gateway cgroup entirely (a separate cgroup-isolation change). This page
-  reduces the footprint; that card removes the coupling.
+- `t_6b5fe961` — moves workers **out of** the gateway cgroup entirely (the
+  terminal-command half, landed in `ce1fb45d32`). This page's scope change does
+  the same for **language servers**, which that commit did not cover.
 - `t_5ae9b5c8` — the gateway's watchdog kill mechanism, and the owner of the
   `memory.high` re-evaluation.
 - `t_1915c9a3` — guard the gateway self-restart so a restart does not kill
