@@ -454,10 +454,12 @@ working as designed, bounded at 24 hours per park.
 
 **Symptom (2026-11-30, `t_3d00480e`):** 49 cards spun on the quota-park path,
 each re-parked **every tick** against the *same* stale `rate_limited` run —
-**109 `quota_parked` events per card** at the time of the report (**110** on
-the board as of 2026-11-30 07:45Z), and no worker attempt since the original
+**109 `quota_parked` events per card** at the time of the report (peak **110**
+observed on the board on 2026-11-30), and no worker attempt since the original
 wall. The wall had lifted hours earlier, yet the cards still could not
-dispatch.
+dispatch. The count is a symptom of the loop, not a stable figure — once the
+guards are live the per-card park count stops climbing (it was falling, 110 →
+66, by 07:58Z on the same day).
 
 The cause was a re-park loop: `_park_rate_limited()` stamped a **fresh**
 deadline on every tick, so the deadline always sat in the future and the card
