@@ -2497,6 +2497,29 @@ DEFAULT_CONFIG = {
         # checkout it touches is untrusted: a worker touching two repos runs TWO
         # pyright processes. With four profiles live that multiplied without limit.
         "max_clients": 2,
+        # MemoryMax (MiB) of the transient systemd scope each language server runs
+        # in. 0 = DERIVE from the shared host memory budget.
+        #
+        # A language server is a THIRD-PARTY PROGRAM, not gateway state, but a plain
+        # child of the gateway inherits the gateway's service cgroup -- so its memory
+        # is charged against the gateway's memory.high/memory.max. That coupling is
+        # what made the gateway kill ITSELF on 2026-11-11 (t_2dfa12f1): the working set
+        # crossed memory.high, reclaim starved the event loop, and
+        # gateway/shutdown_watchdog.py fired.
+        #
+        # Spawning each server in its own `systemd-run --user --scope` unit moves the
+        # charge to the SCOPE. The gateway's budget is then spent on gateway state
+        # only, and a runaway index is killed by this limit instead of pushing the
+        # gateway into reclaim. It degrades safely: no user bus, no systemd-run, or a
+        # failed scope means the server runs UNSCOPED, exactly as before.
+        #
+        # 0 is the DEFAULT on purpose: the ceiling is then computed by
+        # agent/lsp/cgroup.py from hermes_cli/memory_budget.py -- the SAME module
+        # that sizes worker scopes -- so there is never a second, independent memory
+        # number that can drift from the host's real budget. Setting a non-zero value
+        # here is an explicit operator override; it is still clamped to the
+        # host-wide budget by the same module.
+        "scope_memory_max_mb": 0,
         # Per-server overrides keyed by registry server_id (pyright, gopls...): disabled: true;
         # command: ["path/to/server", "--stdio"] (bypasses auto- install); env: {...};
         # initialization_options: {...} (merged into LSP initializationOptions).

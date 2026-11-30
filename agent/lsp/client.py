@@ -152,7 +152,9 @@ class LSPClient:
     def __init__(self, *, server_id: str, workspace_root: str, command: list[str],
                  env: Optional[dict[str, str]] = None, cwd: Optional[str] = None,
                  initialization_options: Optional[dict[str, Any]] = None,
-                 seed_diagnostics_on_first_push: bool = False) -> None:
+                 seed_diagnostics_on_first_push: bool = False,
+                 scope_memory_max_mb: int = 0,
+                 max_lsp_clients: int = 2) -> None:
         self.server_id = server_id
         self.workspace_root = workspace_root
         # Roots this server serves.  Single-root servers only ever hold ``workspace_root``;
@@ -163,6 +165,10 @@ class LSPClient:
         self._cwd = cwd or workspace_root
         self._init_options = initialization_options or {}
         self._seed_first_push = seed_diagnostics_on_first_push
+        # MemoryMax of the transient scope this server runs in (MiB); 0 = derive from the host budget.
+        self._scope_memory_max = int(scope_memory_max_mb or 0)
+        # The live language-server population cap; the divisor for the host-wide budget term.
+        self._max_lsp_clients = max(1, int(max_lsp_clients or 2))
 
         self._proc: Optional[asyncio.subprocess.Process] = None
         self._stderr_task: Optional[asyncio.Task] = None
@@ -258,12 +264,47 @@ class LSPClient:
                 e.args = (f"{e} ({details})",)
             raise
 
+    def _scope_memory_max_mb(self) -> int:
+        """The MemoryMax (MiB) for this server's transient scope.
+
+        An operator-configured ``lsp.scope_memory_max_mb`` wins outright (it is
+        still clamped to the host-wide budget). Otherwise the ceiling is
+        DERIVED from the shared memory budget module — never a second,
+        independent memory number — using the bounded language-server
+        population (``lsp.max_clients``) as the divisor.
+
+        0 means "the host's RAM is unknown"; the caller then falls back to the
+        module default rather than inventing a number.
+        """
+        from agent.lsp.cgroup import DEFAULT_SCOPE_MEMORY_MAX_MB, lsp_scope_memory_max_bytes
+
+        configured = self._scope_memory_max or 0
+        if configured:
+            return configured
+        bytes_cap = lsp_scope_memory_max_bytes(max_lsp_clients=self._max_lsp_clients)
+        if bytes_cap <= 0:
+            return DEFAULT_SCOPE_MEMORY_MAX_MB
+        return max(64, bytes_cap // (1024 * 1024))
+
     async def _spawn(self) -> None:
         from agent.delegation_context import delegated_child_subprocess_env
+        from agent.lsp import cgroup as lsp_cgroup
         from tools.environments.local import hermes_subprocess_env
         cmd = self._command
         if sys.platform == "win32" and cmd[0].lower().endswith((".cmd", ".bat")):
             cmd = ["cmd.exe", "/c", *cmd]  # CreateProcess can't run .cmd/.bat shims directly
+        env = delegated_child_subprocess_env({**hermes_subprocess_env(), **(self._env or {})})
+        # A language server is a third-party program, not gateway state. Spawned as a plain child
+        # it inherits the gateway's service cgroup and spends the gateway's memory.high/memory.max
+        # budget -- which is how an unbounded set of them starved the event loop and got the
+        # gateway to SIGKILL itself (t_2dfa12f1). Run it in its own systemd scope instead: the
+        # scope carries its own MemoryMax, so the server's memory is charged to the SCOPE, and a
+        # runaway index is killed by that limit rather than by the gateway's. Every step degrades
+        # to the old unscoped behaviour rather than failing the spawn.
+        scoped = lsp_cgroup.scoped_command(cmd, self._cwd, memory_max_mb=self._scope_memory_max_mb())
+        if scoped is not None:
+            cmd = scoped
+            env = lsp_cgroup.scope_env(env)
         try:
             # start_new_session=True gives the server its own process group; otherwise it inherits
             # the gateway's pgid and mcp_tool's orphan sweeper can killpg() the TUI parent with it.
@@ -274,7 +315,7 @@ class LSPClient:
             self._proc = await asyncio.create_subprocess_exec(
                 cmd[0], *cmd[1:], limit=_STREAM_LIMIT,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                env=delegated_child_subprocess_env({**hermes_subprocess_env(), **(self._env or {})}), cwd=self._cwd,
+                env=env, cwd=self._cwd,
                 start_new_session=True,  # detached-spawn: ok — the group goes to own_process_groups below
                 creationflags=windows_hide_flags(),
             )
