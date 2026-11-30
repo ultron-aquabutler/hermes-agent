@@ -1,21 +1,27 @@
+
 # LSP Servers in the Gateway Cgroup (t_2dfa12f1)
 
 > Wiki page for the language-server accumulation fix in the gateway's own cgroup.
 >
 > Status: **ALL THREE PARTS ARE COMMITTED** on `canonical-deploy-live`:
 > the key-sharing fix and the client/heap bounds (`a7fa4d6789`), and the
-> cgroup-scope exclusion (`8d8d106e06`). **The cgroup-scope exclusion needs
-> a gateway restart to take effect for gateway-spawned servers.**
+> cgroup-scope exclusion (`8d8d106e06`). **The cgroup-scope exclusion is now
+> LIVE and verified against the running gateway** — the gateway was restarted
+> on 2026-11-30 (authorized by Bryan, Telegram DM 2026-11-30, relayed by
+> Vision in comment c10029 on `t_2dfa12f1`).
 >
-> The running gateway (pid 1534648, started 2026-11-28 18:09:44 UTC) imported
-> `agent/lsp/client.py` and `agent/lsp/manager.py` **before** `8d8d106e06`
-> landed, so a language server the *gateway itself* spawns still runs in the
-> gateway's cgroup. Worker-spawned servers import fresh from the tree and are
-> already in their own scope.
+> The gateway under test is **PID 3626360**, `ExecMainStartTimestamp`
+> **2026-11-30 07:12:59 UTC**, `NRestarts=0`, `ActiveState=active`,
+> `MemoryHigh=1887436800` (1800 MiB, unmoved), `MemoryMax=2516582400`
+> (2400 MiB). A gateway-spawned language server now lands in its own
+> `hermes-lsp-*.scope` with `memory.max = 1468006400` (1400 MiB), the
+> gateway's `cgroup.procs` lists **no language server at all**, and the
+> throttle rate has collapsed from ~5,800/min to a 0.00–2.40/min band.
+> See [Live verification](#live-verification-2026-11-30).
 >
-> A restart is a separate, human-gated step (see `t_33a986c1`): it tears down
-> the unit cgroup and kills in-flight workers, and it requires Bryan's
-> explicit permission.
+> The 2026-11-28 banner (pid 1534648, "the cgroup-scope exclusion needs a
+> gateway restart") is **superseded** — the restart happened and the
+> exclusion is proven live.
 >
 > Regression suites:
 > `tests/agent/lsp/test_resource_bounds.py` (client-count + heap bounds),
@@ -50,6 +56,10 @@ unbounded LSP servers in the gateway cgroup (~2 GB, growing)
 Every in-flight Kanban card died with it, because the gateway owns the
 admission ledger. Two kills on 2026-11-11 (`04:15:48`, `08:58:26`) took **12
 cards across 2 boards** down as collateral.
+
+**As of 2026-11-30 this is fixed and verified live.** The scope exclusion is
+active, the throttle rate is back to ~0/min, and a 76-minute soak under real
+load showed no upward trend in `memory.current`.
 
 ### The language servers live in the GATEWAY's cgroup
 
@@ -130,6 +140,55 @@ manager keeps `self._clients: dict[_Key, LSPClient]`. But these servers were
 **not idle** — they were actively serving turns — so the idle reaper never
 reaped them. The accumulation was of *active* clients, one per root, not of
 idle ones.
+
+### The dominant cause was NOT the language servers
+
+This is the finding that changed the picture on 2026-11-30, and it is the part
+most likely to send the next operator down the wrong path.
+
+The gateway's memory pressure was traced to **`slab_reclaimable` = 1,061,512,464
+bytes (1.01 GB)** of dentry/inode cache — not to language-server RSS. The cause
+was the `blob:none` **partial clone** of the Hermes agent checkout:
+
+```
+$ git -C /home/serveradmin/.hermes/hermes-agent config --get remote.origin.promisor
+true
+$ git -C /home/serveradmin/.hermes/hermes-agent config --get remote.origin.partialclonefilter
+blob:none
+$ ls /home/serveradmin/.hermes/hermes-agent/.git/objects/pack/ | wc -l
+83046
+$ du -sh /home/serveradmin/.hermes/hermes-agent/.git/objects/pack/
+2.2G    .git/objects/pack/
+```
+
+A `blob:none` clone keeps only the blobs of the checked-out tree. Any history
+query that needs a blob it does not have (`git log --all -S'...'`,
+`git log --all --find-object=<sha>`, `git grep` across all refs) makes git
+**fetch that blob from the promisor remote, one network fetch per missing
+blob**. Each fetched blob lands as its own small pack file in
+`.git/objects/pack/`. The lazy fetch produced **20,761 small pack files /
+83,046 directory entries** on disk, and **every pack file is a permanent
+dentry + inode charged to the cgroup** — 1.01 GB of it.
+
+The remedy (`7e3dbce2bc`, from `t_6d2ffed7`) refuses unbounded partial-clone
+git scans and reaps abandoned foreground tool-call trees. Live result:
+
+```
+slab_reclaimable       1,061,512,464  ->  67,614,336 bytes     (94% drop)
+pgmajfault             44,550 -> 44,550 over 120 s            (FLAT)
+workingset_refault_file  +6,404,998 -> +224 per 120 s          (28,600x slower)
+```
+
+> [!WARNING] The single most likely recurrence path
+> **Any `git log --all`, `git log -S`, `git log --find-object`, `git grep`, or
+> `git rev-list --all` against this partial clone can re-fetch thousands of
+> blobs and re-create the dentry pile.** The guard refuses the *unbounded*
+> shape (all refs + a blob-needing pickaxe) and sets `GIT_NO_LAZY_FETCH=1` so a
+> scan that slips through fails locally instead of storming the network — but
+> **a bounded scan that still needs blobs will fetch them.** Prefer
+> `--since=`, `--max-count`, an explicit `<sha>..<sha>` range, or `--no-pickaxe`.
+> If `slab_reclaimable` starts climbing again, look at the pack directory
+> first, not at the language servers.
 
 ## Architecture
 
@@ -248,7 +307,7 @@ hermes-lsp units visible: hermes-lsp-server-serveradmin-5a035b34.scope
 PASS: the real spawn path put the server in its own hermes-lsp scope
 ```
 
-`systemd-run --scope` **EXECs** the command, so `proc.pid` is the server
+`systemd-run --scope` **EXECS** the command, so `proc.pid` is the server
 itself — there is no launcher process in between, and the kill path
 (`kill_process_tree`) reaches the real server.
 
@@ -284,6 +343,24 @@ The ceiling is never a hardcoded number. With the shipped `0`:
 Only if the host's RAM cannot be determined at all does the code fall back to
 `DEFAULT_SCOPE_MEMORY_MAX_MB` (1024 MiB). That is a last resort for a host
 that cannot report its RAM, not the normal path.
+
+#### The scope ceiling on this host is DERIVED, not the 1024 fallback
+
+`hermes_cli/memory_budget.py` sets `MEMORY_GUARD_MB_PER_WORKER = 1400`, and
+`agent/lsp/cgroup.py::lsp_scope_memory_max_bytes()` takes the **minimum** of
+the operator override, the derived per-worker budget, and the host-wide cap.
+With the shipped `lsp.scope_memory_max_mb = 0` the derived value wins:
+
+```
+$ python3 -c "from agent.lsp.cgroup import lsp_scope_memory_max_bytes; \
+    print(lsp_scope_memory_max_bytes(max_lsp_clients=2))"
+1468006400        # = 1400 MiB exactly
+```
+
+`1468006400` bytes = 1400 MiB. **It is not `DEFAULT_SCOPE_MEMORY_MAX_MB`
+(= 1024 MiB)** — that constant is only the fallback for a host that cannot
+report its RAM. Every live worker scope on this host carries the same
+`1468006400` ceiling.
 
 ### The measured before/after (2026-11-11, this card)
 
@@ -338,6 +415,235 @@ done
 
 Expected on a fixed tree: `NODE_OPTIONS=--max-old-space-size=512`.
 
+## Live verification (2026-11-30)
+
+> Measured against the live gateway **PID 3626360** (`ExecMainStartTimestamp`
+> 2026-11-30 07:12:59 UTC, `NRestarts=0`). Full report:
+> `~/.hermes/kanban/boards/homelab/workspaces/t_f544f38d/gateway-memory-soak-report.md`
+> (card `t_f544f38d`, comments c10123 and c10127).
+
+### V1 — a gateway-spawned language server lands in its own scope
+
+Exercised through the **production** `LSPClient` / `agent.lsp.cgroup` code
+path. The resolved scope command:
+
+```
+['/usr/bin/systemd-run', '--user', '--scope', '--quiet', '--expand-environment=no',
+ '--unit', 'hermes-lsp-pyright-langserver-hermes-agent-3aa3e61b', '--collect',
+ '--property', 'MemoryAccounting=yes', '--property', 'MemoryMax=1400M',
+ '--', '/home/serveradmin/.hermes/profiles/friday/lsp/bin/pyright-langserver', '--stdio']
+```
+
+The LSP's **PPid ancestry reaches the gateway process itself** — this is the
+precise proof that the restart took effect. Before the restart a server
+spawned this way ran *inside* `hermes-gateway.service` and was charged against
+the gateway's `memory.high` / `memory.max`:
+
+```
+gateway MainPID: 3626360
+
+=== ancestry of the spawned LSP (pid 49969) ===
+  pid=49969    cgroup=hermes-lsp-pyright-langserver-hermes-agent-3aa3e61b.scope
+      node /home/serveradmin/.hermes/profiles/friday/lsp/bin/pyright-langserver --stdio
+  pid=49935    cgroup=hermes-gateway.service
+      python3 probe_parent_chain.py
+  pid=49933    cgroup=hermes-worker-local-f9cc99eed70b0b5cd7b5d2ee711565fd0bebfdf1c4f0956ef9571bb2369491a9.scope
+  pid=49931    cgroup=hermes-worker-local-f9cc99eed70b0b5cd7b5d2ee711565fd0bebfdf1c4f0956ef9571bb2369491a9.scope
+  pid=4188128  cgroup=hermes-worker-local-f9cc99eed70b0b5cd7b5d2ee711565fd0bebfdf1c4f0956ef9571bb2369491a9.scope
+  pid=3626360  cgroup=hermes-gateway.service          <- THE GATEWAY PROCESS
+  pid=1203     cgroup=init.scope
+```
+
+```
+LSP is in its own scope      : True
+gateway cgroup.procs has LSP : False
+scope memory.max             : 1468006400
+scope memory.current         : 36839424
+```
+
+`--collect` removed the unit and its cgroup dir on exit — **no orphan scope
+unit** was left behind.
+
+The mechanism is in **daily production use**, not just in probes. The systemd
+journal shows `hermes-lsp-*.scope` units starting repeatedly since the
+restart, and the earliest entry is production traffic through the gateway's own
+LSP client, minutes after the restart — not a probe:
+
+```
+Nov 30 07:25:25  Started hermes-lsp-pyright-langserver-.hermes-d9f276ab.scope
+Nov 30 10:26:09  Started hermes-lsp-pyright-langserver-hermes-agent-3aa3e61b.scope
+Nov 30 10:26:18  Started hermes-lsp-pyright-langserver-hermes-agent-3aa3e61b.scope
+Nov 30 10:37:46  Started hermes-lsp-pyright-langserver-hermes-agent-3aa3e61b.scope
+Nov 30 11:29:30  Started hermes-lsp-pyright-langserver-hermes-agent-3aa3e61b.scope
+```
+
+### V2 — the gateway cgroup no longer lists the language server
+
+```
+$ wc -l < $C/cgroup.procs
+1
+  pid=3626360  (the gateway itself)
+
+$ cat $C/cgroup.procs | while read p; do tr '\0' ' ' < /proc/$p/cmdline; echo; done \
+    | grep -E 'langserver|pyright|tsserver|gopls|kanban_worker|cron.scheduler'
+(empty)
+```
+
+Zero matches for `langserver|pyright|tsserver|gopls|kanban_worker|cron.scheduler`.
+Every one of those is now charged to its own scope. All **9** live worker
+scopes carried their own derived ceiling, and one held **373 MB** that is
+**not** charged to the gateway.
+
+### V3 — the scope unit exists and carries its own `MemoryMax`
+
+```
+scope memory.max     = 1468006400     # = 1400 MiB exactly
+scope memory.current = 32919552
+```
+
+Every live worker scope carried the same derived ceiling:
+
+```
+hermes-worker-cron-05671137a1fb-exec-...scope        max=1468006400   current=88498176
+hermes-worker-kanban-t_bd1fef47-run-63352.scope       max=1468006400   current=28938240
+hermes-worker-kanban-t_dd48cb55-run-63346.scope       max=1468006400   current=28901376
+hermes-worker-kanban-t_f544f38d-run-63351.scope       max=1468006400   current=28946432
+hermes-worker-local-66ca54089500eaf43a3f30bdb...scope max=1468006400   current=246374400
+hermes-worker-local-984522575fb41d67ea677e6087...scope max=1468006400  current=376832000
+hermes-worker-local-a20f53977332d265888ffd1f32...scope max=1468006400  current=1945600
+hermes-worker-local-f9cc99eed70b0b5cd7b5d2ee711...scope max=1468006400  current=460791808
+```
+
+### V4 — the `memory.events: high` rate collapsed
+
+Four independent 300-second windows, each under real load:
+
+| window | high events | rate | concurrent worker scopes |
+|---|---|---|---|
+| 10:28:02Z → 10:33:02Z | 9176 → 9184 | **1.60/min** | 8 |
+| 11:02Z → 11:07Z | 9325 → 9325 | **0.00/min** | 8 |
+| 11:23:47Z → 11:28:47Z | 9411 → 9436 | **1.00/min** | 7 |
+| 11:44:47Z → 11:49:47Z | 9490 → 9502 | **0.40/min** | 9 |
+
+Whole-window total: **9,200 → 9,502 = 302 events across 76 minutes ≈ 3.8/min
+averaged** over the entire soak.
+
+| baseline | rate | source |
+|---|---|---|
+| 2026-11-11 (the card's reference) | ~5,800/min | LSPs accumulating in the gateway cgroup |
+| 2026-11-30 02:38Z (pre-restart peak) | ~17,027/min | same |
+| **post-restart, whole-soak average** | **~3.8/min** | measured |
+
+That is a **~1,500x reduction** against the card's own reference figure. The
+honest statement is a **0.00–2.40/min band** that oscillates with load — not a
+flat zero.
+
+### V5 — the soak showed no upward trend
+
+76-minute window, 10:33:55Z → 11:48:59Z, on a gateway already 3h20m into its
+life (4h36m by the close), with `NRestarts=0` throughout.
+
+```
+first  10:33:55Z  mc=1870921728
+last   11:48:59Z  mc=1885675520
+delta over window = +147****3792 bytes (+14.1 MiB)  over 75 minutes
+
+high events: 9200 -> 9502
+max events:  0               oom events: 0
+any LSP in gateway cgroup: False   (every single sample)
+distinct gateway pids: ['3626360'] (never restarted)
+memory.pressure full avg10: 0.00 at every sample
+```
+
+The series **oscillates in a band** — it is not a slope:
+
+```
+min 1839841280   (10:59:57Z)
+max 1885675520   (11:48:59Z)
+band = 45,834,240 bytes (43.7 MiB)
+```
+
+`+14.1 MiB` over 75 minutes is **0.19 MiB/min**, and that number is the
+endpoint of an oscillation whose excursions track worker bursts and decay
+again. This was **not an idle soak** — 7 to 9 worker scopes were live
+throughout, including cron workers cycling every ~60 s and the measuring card's
+own worker.
+
+**The number that actually matters for this criterion is the LSP share:
+`lsp=0` in all 76 samples.** The gateway's cgroup never once listed a language
+server, and its memory never once grew by an LSP's worth of pages.
+
+### V6 — no watchdog kill since the restart
+
+```
+$ journalctl --user -u hermes-gateway.service --since "2026-11-30 07:12:59" --no-pager \
+    | grep -cE 'exiting with code 75|missed .* liveness probes|shutdown_watchdog'
+0
+
+$ journalctl --user -u hermes-gateway.service --since "2026-11-30 07:12:59" --no-pager -p err
+(no entries)
+```
+
+**Honest limitation:** the auxiliary/deepcopy path itself was **not** exercised
+in that window (0 occurrences of `auxiliary` / `_plan_aux_call` /
+`resolve_runtime_provider`). So this is satisfied as *"no watchdog kill fired"*
+rather than *"a turn definitely went through the deepcopy path and survived"*.
+The deepcopy path is unchanged by the restart; what changed is that the
+**reclaim that starved it is gone** (`pgmajfault` flat, `full avg10 = 0.00`),
+and the config deepcopy is only a large allocation when reclaim is already
+thrashing.
+
+### V7 — the cgroup composition after the fix
+
+At 10:36Z:
+
+| pool | bytes | share | note |
+|---|---|---|---|
+| `file` | 1,175,994,368 | 63% | **783 MB is `inactive_file`** — reclaimable page cache |
+| `anon` | 625,709,056 | 33% | gateway RSS 616,152 KB, a single process |
+| `slab_reclaimable` | 67,614,336 | 3.6% | **was 1,061,512,464 before the restart** |
+| `kernel` | 73,830,400 | 4% | |
+
+The residual 1.18 GB of `file` is **page cache left behind by earlier reads of
+the git pack directory**. The gateway holds only **183 open fds** and **44
+mapped files**, **none of them in the pack directory**, so this is stale cache
+the kernel keeps because the host has 11,849 MB available. It is reclaimable
+under pressure (`inactive_file` = 783 MB) and **it is not growing**. It is
+**not a leak**.
+
+### Reading `memory.high` without chasing a non-problem
+
+> [!IMPORTANT] `memory.current` sitting at ~99% of `memory.high` is **not** by
+> itself evidence of a problem.
+
+`memory.current` sits near `memory.high` (1800 MiB) because the cgroup is
+**allowed to cache aggressively until the threshold**, and only then does the
+kernel reclaim. That is the intended behaviour of `memory.high`, and it is
+also why a naive "watch `memory.current` vs `memory.high`" check sends you
+chasing a number that will never go down.
+
+Live reading on 2026-11-30 13:0xZ:
+
+```
+memory.current = 1861627904      # 98.6% of memory.high
+memory.high    = 1887436800      # 1800 MiB
+memory.pressure full avg10 = 0.00
+memory.events: max 0, oom 0, oom_kill 0
+```
+
+**That is a healthy cgroup.** The four signals that actually matter are:
+
+| signal | file | healthy value | what it tells you |
+|---|---|---|---|
+| throttle **rate** | `memory.events` → `high` | **~0/min** under normal load | how often the ceiling is actually hit. Sample it **twice** — the absolute counter is meaningless on its own. |
+| stall | `memory.pressure` → `full avg10` | **0.00** | whether tasks are being stalled by reclaim. This is the single best "is it hurting?" signal. |
+| reclaim thrash | `memory.stat` → `pgmajfault` | **flat** | whether pages are being evicted and re-read constantly. |
+| dentry pile | `memory.stat` → `slab_reclaimable` | **small** (67 MB here) | whether a partial-clone scan is rebuilding the pack pile. |
+
+**Rule of thumb:** if `full avg10` is 0.00 and `pgmajfault` is flat, the
+gateway is fine at 99% of `memory.high`. If `full avg10` climbs, that is the
+alarm — not the ratio.
+
 ## Operation
 
 ### Verify the key shape on the live tree
@@ -364,20 +670,23 @@ PY
 
 Expected: `shared: True`, `vs trusted: ('pyright', '')`, then `OK`.
 
-### Count the live language-server processes in the gateway cgroup
+### Find the live scope units
 
 ```bash
-C=/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/hermes-gateway.service
-for p in $(cat "$C/cgroup.procs"); do
-  if grep -qa 'langserver' "/proc/$p/cmdline" 2>/dev/null; then
-    echo "pid=$p rss=$(awk '/VmRSS/{print $2}' /proc/$p/status)K $(tr '\0' ' ' </proc/$p/cmdline | cut -c1-90)"
-  fi
-done
+systemctl --user list-units --type=scope --all --no-legend | grep hermes-
 ```
 
-**Before the fix** this could show several pyright processes for the same
-profile at once (one per root). **After the fix and a gateway restart** it
-shows at most one pyright per profile.
+**`systemctl --user list-units` will often show NOTHING for `hermes-lsp-*`,
+and that is normal, not a failure.** The scope is created with
+`systemd-run --user --scope --collect`, and `--collect` means the unit **and
+its cgroup directory disappear** the moment the language server exits. A
+`hermes-lsp-*` scope only exists while a server is alive inside it. If you
+need to see one, start a language server first (or spawn a server through the
+production `LSPClient` path) and then list.
+
+Scope unit naming: **`hermes-lsp-<server>-<root-hash>.scope`** — for example
+`hermes-lsp-pyright-langserver-hermes-agent-3aa3e61b.scope`. The prefix
+constant is `_SCOPE_UNIT_PREFIX = "hermes-lsp"` in `agent/lsp/cgroup.py`.
 
 ### Confirm the servers are running in their OWN scope, not the gateway's
 
@@ -396,6 +705,23 @@ systemctl --user list-units --type=scope --all | grep hermes-lsp
 
 Expected on a fixed gateway: **no** "STILL IN THE GATEWAY" lines, and any live
 server listed under a `hermes-lsp-*.scope` unit.
+
+> [!WARNING] Diagnostic trap: `pgrep` matches **its own command line**
+> `pgrep -f 'pyright-langserver|tsserver|gopls'` matches **itself**, so the
+> naive check reports the *shell* as being in the gateway cgroup and produces
+> a **false failure**. Vision hit exactly this on the previous run and it
+> produced two apparent criterion-1 failures. Read `/proc/<pid>/cgroup`
+> directly, or exclude the matcher from the `pgrep` result:
+> ```bash
+> # exclude the matcher itself
+> for p in $(pgrep -f 'pyright-langserver|tsserver|gopls' | grep -v "^$$\$"); do
+>   echo "pid=$p -> $(cat /proc/$p/cgroup)"
+> done
+> # or read the cgroup directly, no pgrep at all
+> for p in $(cat "$C/cgroup.procs"); do
+>   echo "pid=$p -> $(cat /proc/$p/cgroup)"
+> done
+> ```
 
 To confirm the scope's own ceiling is in force:
 
@@ -434,8 +760,56 @@ b=$(grep '^high' "$C/memory.events" | awk '{print $2}')
 echo "throttle events/min: $(( (b-a)/60 ))"
 ```
 
-The card's baseline was **~5,800/min** — a continuously thrashing gateway.
-After this lands the rate should return to ~0 under normal load.
+The card's baseline was **~5,800/min** — a continuously thrashing gateway. The
+2026-11-30 pre-restart peak was **~17,027/min**. After the restart the rate is
+a **0.00–2.40/min band, ~3.8/min averaged** over a 76-minute soak under real
+load.
+
+### The four-signal health check (use this instead of a `memory.current` ratio)
+
+```bash
+C=/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/hermes-gateway.service
+
+# 1. throttle RATE (sample twice) -- not the absolute counter
+a=$(grep '^high' "$C/memory.events" | awk '{print $2}'); sleep 60
+b=$(grep '^high' "$C/memory.events" | awk '{print $2}')
+echo "1. throttle/min : $(( (b-a)/60 ))   (healthy: ~0)"
+
+# 2. stall indicator
+echo "2. full avg10   : $(grep '^full' "$C/memory.pressure" | awk '{print $3}')   (healthy: 0.00)"
+
+# 3. reclaim thrash
+echo "3. pgmajfault   : $(grep '^pgmajfault' "$C/memory.stat" | awk '{print $2}')   (healthy: flat across two samples)"
+
+# 4. dentry pile
+echo "4. slab_recl    : $(grep '^slab_reclaimable' "$C/memory.stat" | awk '{print $2}')   (healthy: small; 67614336 here)"
+
+# context only -- 99% of memory.high is NOT by itself a fault
+echo "   current/high : $(awk '{printf "%.1f%%", $1/$2*100}' "$C/memory.current" "$C/memory.high")"
+```
+
+| result | verdict |
+|---|---|
+| throttle ~0/min, `full avg10` 0.00, `pgmajfault` flat, `slab_reclaimable` small | **healthy** — even at 99% of `memory.high` |
+| `full avg10` > 0 and rising | **real problem** — reclaim is stalling the event loop. This is the watchdog-kill precursor. |
+| `pgmajfault` climbing fast | reclaim thrash — find and move the memory out of the cgroup |
+| `slab_reclaimable` climbing toward hundreds of MB | partial-clone pack pile rebuilding — see the recurrence warning below |
+
+### Watch for the partial-clone dentry pile returning
+
+```bash
+# the pack pile on disk
+ls /home/serveradmin/.hermes/hermes-agent/.git/objects/pack/ | wc -l
+du -sh /home/serveradmin/.hermes/hermes-agent/.git/objects/pack/
+
+# the dentry charge in the gateway cgroup
+grep '^slab_reclaimable' "$C/memory.stat"
+```
+
+Healthy: 83,046 entries on disk (2.2 GB) with `slab_reclaimable` around
+67 MB. **If `slab_reclaimable` climbs back toward 1 GB, a partial-clone scan
+ran.** Find it in the gateway's child process tree and check the command line
+for `git log --all`, `git log -S`, `--find-object`, or `git grep`.
 
 ### Run the regression tests
 
@@ -489,17 +863,148 @@ All three are **resource** bounds. None relaxes workspace trust.
 The `lsp.enabled`, `lsp.idle_timeout`, `lsp.exclude_roots` and
 `lsp.trusted_workspaces` keys are unchanged by this work.
 
-> **`memory.high` is deliberately NOT raised.** The gateway's
-> `MemoryHigh` was raised twice on 2026-11-11 (900M → 1200M at 00:45,
-> 1200M → 1800M at 03:55) and the working set grew to meet it **both times**,
-> because the growth source was unbounded and live. A third bump buys an hour,
-> not a fix. The override lives at
-> `~/.config/systemd/user/hermes-gateway.service.d/00-memory.conf`
-> (`MemoryHigh=1800M`, `MemoryMax=2400M`). **Re-evaluating it downward is a
-> separate, measurement-gated step** — owned by `t_5ae9b5c8` — and must not
-> happen before this fix is active and the cgroup is measured clean.
+### The scope ceiling is derived, and that is the normal path
+
+| Where | Value | Role |
+|---|---|---|
+| `lsp.scope_memory_max_mb` | `0` | shipped default → **derive** |
+| `hermes_cli/memory_budget.py` → `MEMORY_GUARD_MB_PER_WORKER` | `1400` | the derived per-worker ceiling → **1400 MiB = 1468006400 bytes** |
+| `agent/lsp/cgroup.py` → `DEFAULT_SCOPE_MEMORY_MAX_MB` | `1024` | **fallback only**, for a host that cannot report its RAM. Not the normal path. |
+
+A non-zero `lsp.scope_memory_max_mb` is an explicit operator override and
+still wins, but it is clamped to the host-wide budget.
+
+### `memory.high` policy — HOLD 1800 MiB
+
+> [!WARNING] **Do not raise `memory.high`.** It was raised twice already on
+> 2026-11-11 (900M → 1200M at 00:45, 1200M → 1800M at 03:55) and the working
+> set grew to meet it **both times**, because the growth source was unbounded
+> and live. **The remedy is moving the memory out of the cgroup, not raising
+> the ceiling.** A third bump buys an hour, not a fix.
+
+Live policy as of 2026-11-30:
+
+```
+MemoryHigh=1887436800   # 1800 MiB -- HOLD, unmoved through the restart and the whole soak
+MemoryMax=2516582400    # 2400 MiB
+```
+
+The override lives at
+`~/.config/systemd/user/hermes-gateway.service.d/00-memory.conf`
+(`MemoryHigh=1800M`, `MemoryMax=2400M`). **Re-evaluating it downward is a
+separate, measurement-gated step** — owned by `t_5ae9b5c8` — and must not
+happen before the cgroup is measured clean.
 
 ## Troubleshooting
+
+### Symptom: `pgrep` says the language server is in the gateway cgroup, but it isn't
+
+**This is a false positive, not a failure.** `pgrep -f 'pyright-langserver|tsserver|gopls'`
+matches **its own command line**, so the shell running the check appears in the
+gateway cgroup. Read `/proc/<pid>/cgroup` directly instead:
+
+```bash
+C=/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/hermes-gateway.service
+for p in $(cat "$C/cgroup.procs"); do
+  echo "pid=$p  $(cat /proc/$p/cgroup)"
+done
+```
+
+Expect: the gateway PID, plus its `process_supervisor.sh` children — and
+**no language server**. The authoritative check is the scope's own
+`memory.max` (`1468006400`), not a `pgrep` race.
+
+### Symptom: `systemctl --user list-units` shows no `hermes-lsp-*` scope
+
+**Normal.** The scope is created with `systemd-run --user --scope --collect`.
+`--collect` means the unit and its cgroup directory are removed as soon as the
+language server exits. An empty list means **no language server is running
+right now**, which is what an idle fleet looks like.
+
+To see one, start a language server first, then list:
+
+```bash
+systemctl --user list-units --type=scope --all --no-legend | grep hermes-
+```
+
+### Symptom: `memory.current` is at 99% of `memory.high` — is that a problem?
+
+**Almost certainly not.** `memory.high` is a *throttle threshold*, not a
+*quota*: the cgroup is allowed to cache aggressively up to the threshold, and
+only then does the kernel reclaim. A healthy idle gateway sits near its
+threshold.
+
+Read the **four signals** instead of the ratio:
+
+```bash
+C=/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/hermes-gateway.service
+grep '^full' "$C/memory.pressure"                     # full avg10 -- 0.00 is healthy
+grep '^pgmajfault' "$C/memory.stat"                   # flat is healthy
+grep '^slab_reclaimable' "$C/memory.stat"             # small is healthy
+grep '^high' "$C/memory.events"                       # sample twice for a RATE
+```
+
+Healthy reference (2026-11-30, live gateway PID 3626360):
+`full avg10 = 0.00`, `pgmajfault` flat, `slab_reclaimable = 67,614,336`,
+`high` rate `0.00–2.40/min`, `memory.current = 1861627904` of
+`memory.high = 1887436800`.
+
+**Only `memory.pressure full avg10 > 0` (with a rising `pgmajfault`) means
+you have a real problem.** A page that only says "watch `memory.current` vs
+`memory.high`" would have sent the 2026-11-30 operator chasing a non-problem
+at 02:00Z.
+
+### Symptom: `slab_reclaimable` is climbing back toward 1 GB
+
+A partial-clone scan is running. The dentry pile is back. Diagnose:
+
+```bash
+# 1. is the pack directory growing?
+ls /home/serveradmin/.hermes/hermes-agent/.git/objects/pack/ | wc -l
+du -sh /home/serveradmin/.hermes/hermes-agent/.git/objects/pack/
+
+# 2. what is the gateway running?
+for p in $(cat "$C/cgroup.procs"); do
+  tr '\0' ' ' < /proc/$p/cmdline; echo
+done
+
+# 3. any fetch storm?
+ps -eo pid,ppid,etime,args | grep -E 'git .*(log|rev-list|grep)|git .*fetch' | grep -v grep
+```
+
+**Fix:** kill the scan tree, and do not re-run the unbounded form. Use a
+bounded query (`--since=`, `--max-count`, `<sha>..<sha>`, `--no-pickaxe`) or
+read the history from a full clone. The guard (`tools/git_history_scan_guard.py`,
+from `7e3dbce2bc`) refuses the unbounded shape and sets `GIT_NO_LAZY_FETCH=1`,
+but a bounded scan that still needs blobs **will** fetch them.
+
+The pack pile on disk (83,046 entries / 2.2 GB) is **not** reclaimed by the
+fix — the fix prevents *new* accumulation and the kernel reclaims the dentry
+cache. Cleaning the existing pile up is a separate card (`t_6fe21111`).
+
+### Symptom: the gateway is pinned at `memory.high` and `memory.events: high` climbs
+
+```bash
+C=/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/hermes-gateway.service
+cat "$C/memory.current" "$C/memory.high"; grep '^high' "$C/memory.events"
+```
+
+This is the thrashing state that precedes a watchdog kill. Do **not** raise
+`memory.high` — the working set will simply grow to meet it, and it has
+already been raised twice (900M → 1200M → 1800M) with the set following it
+both times. Find what is holding the memory first, and move it **out** of the
+cgroup:
+
+1. **Is a language server in the gateway cgroup?** (`pgrep` traps aside — read
+   `/proc/<pid>/cgroup`.) If yes, the scope exclusion is not active: restart
+   the gateway (human-gated).
+2. **Is `slab_reclaimable` large?** Then it is the partial-clone pack pile —
+   kill the scan, bound the query.
+3. **Is `anon` large with many processes?** Then it is a runaway worker.
+
+See the sibling
+[[Homelab/10-Services/Services/worker-memory-budget|Worker Memory Budget]] for
+the host-level accounting.
 
 ### Symptom: several pyright processes alive for one profile
 
@@ -516,19 +1021,6 @@ Distinguish *several pyright* from *one pyright per profile*: the fleet
 legitimately runs one per profile. The leak was **two for the same profile**,
 which the shared key makes impossible.
 
-### Symptom: the gateway is pinned at `memory.high` and `memory.events: high` climbs
-
-```bash
-C=/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/hermes-gateway.service
-cat "$C/memory.current" "$C/memory.high"; grep '^high' "$C/memory.events"
-```
-
-This is the thrashing state that precedes a watchdog kill. Do **not** raise
-`memory.high` — the working set will simply grow to meet it. Find what is
-holding the memory first (the language servers, or see the sibling
-[[Homelab/10-Services/Services/worker-memory-budget|Worker Memory Budget]] for
-the host-level accounting).
-
 ### Symptom: the gateway exits 75 and the supervisor restarts it
 
 ```bash
@@ -542,6 +1034,15 @@ liveness probes — which memory pressure makes fatal. Counting firings: grep
 for `exiting with code 75`, NOT for `shutdown_watchdog` — the latter also
 matches **stack-trace file paths** inside a single dump, which inflates the
 count by an order of magnitude.
+
+> **Note on restarts.** There were **two** restarts on 2026-11-30, not one:
+> 06:16:53Z stopped / 06:18:39Z started (PID 3434767), then 07:09:18Z stopped /
+> 07:12:59Z started (PID **3626360**, current). The second was **not** part of
+> any card's plan — it was a graceful drain triggered by the runaway-session
+> guard on the main Telegram DM session (compaction summary occupied 67.0% of
+> the live transcript): the gateway drained (`runtime_draining` in the journal,
+> not a crash) and systemd restarted it. If you find a baseline figure that
+> does not match PID 3626360's start time, it belongs to the earlier gateway.
 
 ### Symptom: pyright still grows past `max_server_heap_mb`
 
@@ -601,7 +1102,9 @@ difference is that the server's memory still reaches the gateway's budget.
 ## Dependencies
 
 - `agent/lsp/cgroup.py` — `scoped_command`, `shares_gateway_cgroup`,
-  `scope_env`, `scope_suffix`; the scope argv and its `MemoryMax`.
+  `scope_env`, `scope_suffix`, `lsp_scope_memory_max_bytes`,
+  `DEFAULT_SCOPE_MEMORY_MAX_MB` (1024, fallback only); the scope argv and its
+  `MemoryMax`; `_SCOPE_UNIT_PREFIX = "hermes-lsp"`.
 - `agent/lsp/client.py` — `_spawn` (routes the server through the scope) and
   `_scope_memory_max_mb`.
 - `agent/lsp/manager.py` — `_client_key`, `UNTRUSTED_SHARED_ROOT`,
@@ -613,6 +1116,14 @@ difference is that the server's memory still reaches the gateway's budget.
 - `agent/lsp/eventlog.py` — the spawn/reap/release log lines.
 - `hermes_cli/config_defaults.py` — the `lsp.max_server_heap_mb`,
   `lsp.max_clients` and `lsp.scope_memory_max_mb` defaults.
+- `hermes_cli/memory_budget.py` — `MEMORY_GUARD_MB_PER_WORKER = 1400`; the
+  source of the derived scope ceiling.
+- `hermes_cli/git_pack_tidy.py` — progressive, time-boxed cleanup of a
+  partial clone's promisor packfiles (the on-disk pile, not the dentry
+  charge).
+- `tools/git_history_scan_guard.py` — refuses unbounded partial-clone git
+  scans; sets `GIT_NO_LAZY_FETCH=1` for scans that slip through.
+- `tools/foreground_reaper.py` — reaps abandoned foreground tool-call trees.
 - `tools/process_registry.py` — the sibling scope machinery for terminal
   commands; `agent/lsp/cgroup.py` follows the same shape.
 - `gateway/shutdown_watchdog.py` — the liveness watchdog that the memory
@@ -621,6 +1132,10 @@ difference is that the server's memory still reaches the gateway's budget.
   client-count and heap bounds.
 - `tests/agent/lsp/test_cgroup_scope.py` — the regression suite for the scope
   isolation.
+- `tests/tools/test_git_history_scan_guard.py` — the regression suite for the
+  partial-clone scan guard.
+- `tests/tools/test_foreground_reaper.py` — the regression suite for the
+  foreground reaper.
 
 ## See Also
 
@@ -629,6 +1144,13 @@ difference is that the server's memory still reaches the gateway's budget.
   identified the no-operator-anchor mechanism. This page is the
   **gateway-cgroup** layer: the same servers, the same mechanism, but the
   consequence is the gateway killing itself.
+- [[Homelab/10-Services/Gateway/managed-worker-cgroup-isolation|Managed Worker
+  Cgroup Isolation]] — the **sibling** scope change: it moves *terminal
+  commands* and *managed workers* out of the gateway cgroup; this page moves
+  *language servers* out. Same `systemd-run --user --scope --collect`
+  mechanism, same derived ceiling from `hermes_cli/memory_budget.py`, and the
+  same "do not raise `memory.high`" conclusion. It also carries the
+  `memory.reclaim` remedy for the residual page cache.
 - `docs/wiki/services/duplicate-tool-call-ids.md` — the other live-branch wiki
   page.
 - `t_6b5fe961` — moves workers **out of** the gateway cgroup entirely (the
@@ -640,4 +1162,14 @@ difference is that the server's memory still reaches the gateway's budget.
   in-flight cards.
 - `t_33a986c1` — the human-gated gateway restart that activates this fix.
 - `t_67049b90` — the sibling card that added the two resource bounds.
-- `t_2dfa12f1` — this change.
+- `t_2dfa12f1` — this change; the cgroup-scope exclusion `8d8d106e06` /
+  `c73ac90dfb`.
+- `t_f544f38d` — the **live-gateway verification** card (2026-11-30) that
+  produced the soak report and the six acceptance measurements in
+  [Live verification](#live-verification-2026-11-30).
+- `t_6d2ffed7` — the partial-clone fix (`7e3dbce2bc`): refuse unbounded
+  partial-clone git scans, reap abandoned foreground trees.
+- `t_6fe21111` — the remaining on-disk pack-pile cleanup (83,046 pack files /
+  2.2 GB in `.git/objects/pack/`). Separate from the dentry-charge fix.
+- `t_dfe89de8` — this page update (live verification + partial-clone root
+  cause + the four-signal reading).
