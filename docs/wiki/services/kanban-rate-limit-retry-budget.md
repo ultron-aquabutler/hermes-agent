@@ -3,11 +3,16 @@
 The rate-limit retry budget is the bounded backstop on the Kanban dispatcher's
 quota-wall requeue path. It answers one question on every sweep: *has this card
 already burned through its allowance of rate-limited retries?* — and if so, it
-trips the circuit breaker so the card stops being re-dispatched and reaches a
-human instead.
+**parks** the card with a bounded, provider-aware cooldown until the quota
+resets.
+
+It does NOT give the card up, and it does NOT fire a per-card notification. A
+provider quota wall is a provider event, not a card event: it is not the card's
+fault, and it is not terminal — the provider resets.
 
 Written 2026-11-16 by @friday, alongside the fix for the unbounded rate-limit
-requeue loop (kanban `t_911cf02a`).
+requeue loop (kanban `t_911cf02a`). Rewritten 2026-11-29 by @friday after the
+quota-wall give-up storm (kanban `t_aa941a8e`).
 
 ## Overview
 
@@ -64,6 +69,47 @@ saw the rate limits at all. Those cards reached `done`/`blocked` only because
 their *other* outcomes eventually tripped the ordinary breaker, not because the
 rate-limit path was bounded.
 
+### The 2026-11-29 give-up storm (`t_aa941a8e`)
+
+The first fix bounded the retry count by **giving the card up**. That was the
+wrong terminal state. Measured on the live `homelab` board, 2026-11-29
+17:00–20:10Z, during a single MiniMax quota wall (HTTP 429, `Token Plan usage
+limit reached (2056)`):
+
+| Hour (UTC) | `gave_up` events | `respawn_guarded` |
+|---|---|---|
+| 16 | 0 | 7 |
+| 17 | 22 | 341 |
+| 18 | 151 | 519 |
+| 19 | 300 | 6 |
+| 20 (partial) | 75 | 0 |
+
+**375 cards gave up in two hours.** Each `gave_up` event on a card carrying a
+`kanban_notify_subs` row delivers a per-card notification, and `homelab` alone
+carries **264 subscriptions, all pointed at Bryan's DM (8943042074)**. That is
+the "bunch of failed card notifications" Bryan received: 264 DMs for one
+provider outage.
+
+A representative `gave_up` payload:
+
+```json
+{"failures": 17, "effective_limit": 5, "limit_source": "dispatcher",
+ "error": "pid 1445264 exited rate-limited (quota wall) — requeued without counting a failure",
+ "trigger_outcome": "rate_limited", "retry_status": "ready", "sticky": true,
+ "rate_limit_retries": 5, "rate_limit_retry_limit": 5}
+```
+
+Two defects, both now fixed:
+
+1. **A quota failure is not a card failure.** The dispatcher treated five
+   consecutive rate-limited requeues as terminal give-up, exactly as it would
+   treat five worker crashes. A provider quota wall is not the card's fault and
+   it is not permanent — it resets. Such a card must be **parked with a bounded
+   cooldown**, not given up.
+2. **The give-up fired a per-card user-visible notice.** Hundreds of cards
+   dying for one shared reason should produce ONE aggregate notification
+   ("provider quota wall — 300 cards parked until 00:00"), not 300 DMs.
+
 ### What this is NOT
 
 This budget is **not** the protocol-violation budget. That one
@@ -79,20 +125,37 @@ verification subsystem. Every one of those events is dated 2026-08-20 through
 2026-08-26; none occur in November. Breaking a violation streak on a genuinely
 completed run is correct behaviour, not a bug.
 
+### The opposite failure mode: parking forever
+
+Kanban `t_3d00480e` is the mirror image of this defect. The respawn guard used
+to park cards **forever** on stale quota text — a card that mentioned a quota
+wall in an old run could never be dispatched again. Both defects have the same
+root cause: a quota signal was being treated as a terminal card state.
+
+The two together define one behaviour, now implemented: **park with a bounded,
+provider-aware cooldown.** A quota failure parks the card, and the park always
+expires.
+
 ## Architecture
 
 | Piece | Location | Role |
 |---|---|---|
-| `_RATE_LIMIT_RETRY_LIMIT` | `hermes_cli/kanban_db_dispatch.py` | Default consecutive rate-limit allowance (5) |
+| `DEFAULT_RATE_LIMIT_RETRY_LIMIT` | `hermes_cli/kanban_db_dispatch.py` | Default consecutive rate-limit allowance (5) |
+| `_resolve_rate_limit_retry_limit()` | `hermes_cli/kanban_db_dispatch.py` | Reads `kanban.rate_limit_retry_limit` / env; falls back to the default |
 | `_RATE_LIMIT_SCAN_LIMIT` | `hermes_cli/kanban_db_dispatch.py` | Closed runs walked when counting the streak (50) |
 | `_rate_limit_streak()` | `hermes_cli/kanban_db_dispatch.py` | Counts the trailing run of consecutive `rate_limited` closed runs |
-| `_account_rate_limits()` | `hermes_cli/kanban_db_dispatch.py` | Charges the budget; trips the breaker when the streak reaches the limit |
-| `_record_task_failure(..., force_trip=True)` | `hermes_cli/kanban_db_dispatch.py` | Existing breaker primitive, reused unchanged |
+| `_account_rate_limits()` | `hermes_cli/kanban_db_dispatch.py` | Charges the budget; **parks** the card when the streak reaches the limit |
+| `_park_rate_limited()` | `hermes_cli/kanban_db_dispatch.py` | Writes the `quota_parked` event + the park deadline |
+| `_parse_quota_reset_seconds()` | `hermes_cli/kanban_db_dispatch.py` | Extracts the provider's stated reset time from the error text |
+| `_park_seconds_for_quota()` | `hermes_cli/kanban_db_dispatch.py` | Provider-aware park duration, or a bounded default |
+| `_quota_park_deadline()` / `_clear_quota_park_deadline()` | `hermes_cli/kanban_db_dispatch.py` | Read / consume the park deadline from the run metadata |
+| `_batch_failure_deliveries()` | `gateway/kanban_watchers_notifier.py` | Collapses N per-card failure events into ONE message per destination |
+| `_fmt_failure_batch()` | `gateway/kanban_watchers_notifier.py` | Renders the aggregate failure message |
 
 The sweep collects rate-limited task IDs into `sweep.rate_limited` inside
 `detect_crashed_workers`. After the main transaction closes, `_account_rate_limits`
 runs **outside** it — the same shape as `_account_crashes`, which is likewise
-outside the transaction because `_record_task_failure` opens its own
+outside the transaction because `_park_rate_limited` opens its own
 `write_txn`. Calling it inside the transaction raises
 `RuntimeError: write_txn: already inside a transaction`.
 
@@ -105,8 +168,104 @@ once, so the card's budget resets. This is deliberately the same shape as
 `_protocol_violation_streak`.
 
 The consequence worth stating plainly: a card that alternates
-`rate_limited → success → rate_limited → success` never trips. That is
-correct — it is making progress.
+`rate_limited → success → rate_limited → success` never reaches the budget.
+That is correct — it is making progress.
+
+### The park, not the breaker
+
+When the streak reaches the limit, `_park_rate_limited()`:
+
+- leaves the card in its **current dispatchable status** (`ready`) — it is
+  NOT blocked, NOT `done`, and NOT `gave_up`;
+- charges **zero** `consecutive_failures` — a quota wall is not a card failure;
+- writes a **`quota_parked` event** (not a `gave_up` event) carrying the
+  streak, the limit, the park duration and the absolute resume timestamp;
+- stamps `quota_parked_until` into the metadata of the card's most recent
+  `rate_limited` run.
+
+`quota_parked` is deliberately not a terminal kind, so the notifier never
+claims it and never pings on it. It is a provider event — visible on the board,
+silent in the chat.
+
+### The park deadline is provider-aware
+
+A quota wall names its own recovery time. MiniMax answers a 429 with
+*"Token Plan usage limit reached (2056) ... Limit resets at 00:00"*; other
+providers say the same in their own words. `_parse_quota_reset_seconds()`
+understands the two shapes providers actually use:
+
+- a **clock time** — "Limit resets at 00:00", "resets at 3:30 PM" — resolved
+  against the current day, rolling to **tomorrow** when the clock time has
+  already passed today (the provider names the boundary the quota lifts at, and
+  it has not lifted yet);
+- a **relative time** — "resets in 42 minutes", "try again in 2 hours" — used
+  directly.
+
+When the text carries no usable reset time, the park falls back to a bounded
+default (`HERMES_KANBAN_QUOTA_PARK_SECONDS`, default 3600s / 1 hour). The
+default is deliberately generous: cards parked for an hour behind a wall that
+lifts in ten minutes cost nothing (they are parked, not failed), while cards
+parked for five minutes against a wall that says "resets at midnight" burn a
+worker slot and a full card-context reload every five minutes for hours.
+
+The park is bounded on both ends: at least 60 seconds, at most 24 hours.
+
+### The park holds and then releases
+
+`check_respawn_guard()` consults the park deadline **before** the generic
+rate-limit cooldown — the park deadline is the more specific statement about
+the card (it was computed from the provider's own reset time). While the park
+is live the guard returns `"quota_parked"` and the card is not dispatched.
+
+Once the deadline passes, the guard **consumes** the stamp and releases the
+card. If the wall is still up, the next rate-limited requeue grows the streak
+and parks the card again with a **fresh** deadline computed from the new error
+text — so a provider that keeps extending its reset time keeps the card parked
+longer, and a provider that recovers lets it through.
+
+Without this ordering the park was decorative: the card sat in `ready` and the
+generic 5-minute rate-limit cooldown let it straight back into the wall that
+had just parked it.
+
+### A live park is never extended (the re-park loop)
+
+A park must be **idempotent while it is live**. `_account_rate_limits()` skips
+any card whose existing park deadline is still in the future:
+
+```python
+park_until = _quota_park_deadline(conn, tid)
+if park_until is not None and park_until > int(time.time()):
+    continue
+```
+
+Without this guard the park was self-extending, and the card could never reach
+the provider to discover the wall had lifted:
+
+1. `_rate_limit_candidates()` selects every `ready`/`running` card with **any**
+   `rate_limited` run — it does not exclude a card that is already parked.
+2. `_park_rate_limited()` then stamped `until = now + park_seconds`
+   unconditionally.
+3. The deadline slid forward one full park **every dispatcher tick**, and the
+   guard held the card the whole time, so no worker ever ran.
+4. The deadline could therefore never elapse. The card was pinned forever.
+
+**Symptom (2026-11-30, `t_96965e67` and 48 other homelab cards):** 44
+`quota_parked` events on one card in ~17 minutes — one per tick — all
+referencing the **same stale** `rate_limited` run, with `parked_until` always
+~3600 s in the future. Four cards reached 110 events each; 2417 events
+fleet-wide. The provider wall had already lifted (zero HTTP 429s in the gateway
+log) yet the cards could not dispatch. The block-loop detector finally routed
+them to `triage`.
+
+**Symptom in one line:** a card that has many `quota_parked` events and has
+never produced a worker attempt since its last real run.
+
+Note the trap this exposed: a `parked_until` that keeps moving forward looks
+identical to a provider that keeps extending its reset time. It is not. A
+provider-driven extension changes the park **seconds**, and it is bounded at
+24 hours per park. A re-park loop advances the deadline by a whole fresh park
+on **every tick** and is unbounded — see
+[Troubleshooting](#a-card-is-stuck-parked-and-never-resumes).
 
 ### Per-task override
 
@@ -114,9 +273,28 @@ A task's `max_retries` overrides the default allowance, matching the
 protocol-violation budget's behaviour. A card that legitimately needs more
 quota-wall retries can ask for them.
 
+### Failure notifications are batched
+
+The notifier claims each subscription's events independently, so 264 cards with
+`gave_up` events meant 264 independent pings. `_batch_failure_deliveries()`
+runs after the per-card claim and groups the **failure** events
+(`gave_up`, `crashed`, `timed_out`) by destination — `(board, platform, chat_id,
+thread_id)` — so each destination gets ONE message listing the affected cards.
+
+The per-card bookkeeping is unchanged: every card's events are still claimed,
+still advanced, and still rewound on a send failure. Batching affects only how
+many MESSAGES go out, never whether an event is lost. Each batch member
+records its ping against **its own** subscription, so `last_ping_event_id`
+stays accurate per card.
+
+A group of ONE is left exactly as it was — one card failing produces the same
+message it always did. Non-failure events (`completed`, `review_requested`,
+`blocked`, …) are never batched: they carry per-card content, and collapsing
+them would lose the handoff detail the recipient needs.
+
 ## Operation
 
-The budget is automatic. No operator action is required for it to work.
+The budget and the park are automatic. No operator action is required.
 
 To observe a card's current rate-limit streak against the live board:
 
@@ -146,9 +324,36 @@ sqlite3 -header -column \
     GROUP BY task_id ORDER BY rate_limited DESC LIMIT 10;"
 ```
 
-When the budget is exhausted the card is parked `blocked` with a
-`last_failure_error` naming the quota wall, so it surfaces in the normal
-blocked-card review path.
+To see which cards are currently parked behind a quota wall:
+
+```bash
+sqlite3 -header -column \
+  "file:/home/serveradmin/.hermes/kanban/boards/homelab/kanban.db?mode=ro" \
+  "SELECT id, status, consecutive_failures, max_retries
+     FROM tasks WHERE status IN ('ready','running')
+    ORDER BY id LIMIT 20;"
+```
+
+A parked card is `ready` — it looks like ordinary queued work. The park
+deadline lives in the run metadata:
+
+```bash
+sqlite3 -header -column \
+  "file:/home/serveradmin/.hermes/kanban/boards/homelab/kanban.db?mode=ro" \
+  "SELECT task_id, id AS run_id, json_extract(metadata,'\$.quota_parked_until') AS parked_until
+     FROM task_runs
+    WHERE json_extract(metadata,'\$.quota_parked_until') IS NOT NULL
+    ORDER BY parked_until DESC LIMIT 20;"
+```
+
+To see the park events themselves:
+
+```bash
+sqlite3 -header -column \
+  "file:/home/serveradmin/.hermes/kanban/boards/homelab/kanban.db?mode=ro" \
+  "SELECT task_id, payload FROM task_events
+    WHERE kind = 'quota_parked' ORDER BY id DESC LIMIT 10;"
+```
 
 ### Scope: the budget is evaluated BOARD-WIDE
 
@@ -173,29 +378,28 @@ narrow version.
 
 ### Verified behaviour
 
-An end-to-end run against an isolated board, driving the production
-`detect_crashed_workers()` sweep path, produced:
+After the 2026-11-29 change, an end-to-end run against an isolated board,
+driving the production `detect_crashed_workers()` sweep path, produces:
 
 ```
 budget limit = 5
-hit 1: status='ready'   consecutive_failures=0  streak=1  counted_as_crash=False
-hit 2: status='ready'   consecutive_failures=0  streak=2  counted_as_crash=False
-hit 3: status='ready'   consecutive_failures=0  streak=3  counted_as_crash=False
-hit 4: status='ready'   consecutive_failures=0  streak=4  counted_as_crash=False
-hit 5: status='blocked' consecutive_failures=1  streak=5  counted_as_crash=False
-E2E PASS: card parked blocked at the budget, sticky, no open runs
+hit 1: status='ready'   consecutive_failures=0  streak=1  parked=False
+hit 2: status='ready'   consecutive_failures=0  streak=2  parked=False
+hit 3: status='ready'   consecutive_failures=0  streak=3  parked=False
+hit 4: status='ready'   consecutive_failures=0  streak=4  parked=False
+hit 5: status='ready'   consecutive_failures=0  streak=5  parked=True
+E2E PASS: card parked (not given up) at the budget, resumable, no open runs
 ```
 
 Three properties are worth reading off that trace:
 
 1. Under the budget the card requeues `ready` with **zero** failures charged.
-2. At the budget it parks `blocked`, and the trip charges exactly **one**
-   failure — not one per rate-limited requeue.
-3. `counted_as_crash=False` throughout: a quota wall is never booked as a
-   worker crash.
+2. At the budget the card is **parked, not blocked** — it stays `ready`, stays
+   at zero failures, and gets a `quota_parked` event.
+3. No `gave_up` event is ever written for a quota wall.
 
-The block is sticky — `recompute_ready()` does not resurrect a
-budget-exhausted card — and the card is left with no open runs.
+The unit test group covering this is
+`tests/hermes_cli/test_kanban_quota_park.py` (13 tests).
 
 ### Parking a hot card manually
 
@@ -220,19 +424,25 @@ troubleshooting queries below.
 
 | Knob | Default | Where |
 |---|---|---|
-| `_RATE_LIMIT_RETRY_LIMIT` | 5 consecutive rate-limited requeues | `hermes_cli/kanban_db_dispatch.py` |
+| `kanban.rate_limit_retry_limit` | 5 consecutive rate-limited requeues | user config (`config.yaml`), read via `load_user_config_effective(fail_closed=True)` |
+| `HERMES_KANBAN_RATE_LIMIT_RETRY_LIMIT` | 5 | env override; the config value wins over it |
+| `kanban.rate_limit_retry_limit: 0` | — | **disables the park** — cards retry on every cooldown expiry (the historical unbounded behaviour, restored deliberately) |
 | Per-card override | card's `max_retries` | `tasks.max_retries` column |
-| Respawn cooldown | unchanged — rate-limited cards still wait out the quota cooldown before re-dispatch | `hermes_cli/kanban_db.py` |
+| `HERMES_KANBAN_QUOTA_PARK_SECONDS` | 3600 (1 hour) | Fallback park duration when the provider states no reset time |
+| `HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS` | unchanged | Generic rate-limit respawn cooldown in `hermes_cli/kanban_db.py` |
 
-The cooldown behaviour is untouched. The budget is an **attempt-count** bound,
-not a time bound: a card may legitimately wait hours between retries, but it
-cannot retry forever.
+The budget is an **attempt-count** bound on the retry storm; the park is the
+**time** bound that follows it. A card may legitimately wait hours between
+retries, but it cannot retry forever, and it cannot be parked forever.
 
 ## Troubleshooting
 
 ### A card is `blocked` with a rate-limit error and you did not expect it
 
-The budget tripped. Check the streak and the card's `max_retries`:
+Under the current code a quota wall never blocks a card. If you see a card
+`blocked` with a rate-limit error, it was blocked by an **older build** of the
+gateway (before the 2026-11-29 fix) or by an operator action. Check the streak
+and the card's `max_retries`:
 
 ```bash
 sqlite3 -header -column \
@@ -241,21 +451,16 @@ sqlite3 -header -column \
      FROM tasks WHERE id = '<task_id>';"
 ```
 
-`consecutive_failures` will be **low** even when the card has been
-rate-limited many times — that is the whole point of the separate budget,
-and it is the signal that distinguishes a rate-limit loop from a crash loop.
-
-Specifically: while the card is **under** the budget, `consecutive_failures`
-stays at **0**. When the budget trips, the trip itself charges exactly
-**one** failure — not one per rate-limited requeue. A card that burned five
-rate-limited requeues therefore ends up with `consecutive_failures = 1`, not
-`5`. If you see `consecutive_failures` climbing in lockstep with the number
-of rate-limited runs, the budget is not the path that handled that card.
+`consecutive_failures` will be **0** for a quota-parked card — that is the
+whole point of the separate budget, and it is the signal that distinguishes a
+rate-limit park from a crash loop. If you see `consecutive_failures` climbing
+in lockstep with the number of rate-limited runs, the ordinary breaker handled
+that card, not this path.
 
 ### A card is re-dispatching far more often than expected
 
 Confirm the outcome mix. `rate_limited` means the budget should eventually
-stop it; `crashed` means you are looking at a different failure mode (worker
+park it; `crashed` means you are looking at a different failure mode (worker
 crash or protocol violation), which has its own breaker.
 
 ```bash
@@ -265,7 +470,7 @@ sqlite3 -header -column \
     WHERE task_id = '<task_id>' GROUP BY outcome ORDER BY 2 DESC;"
 ```
 
-### A card with many rate-limits never trips the budget
+### A card with many rate-limits never reaches the budget
 
 Check whether non-rate-limited runs are interleaved. The streak is
 consecutive-only by design:
@@ -280,7 +485,7 @@ If a `completed` or `crashed` run sits between the `rate_limited` runs, the
 streak resets at that point. A card that genuinely recovers should not carry an
 old quota-wall budget forever.
 
-### A card is over budget but still `ready`
+### A card is over budget but still being dispatched
 
 The budget is evaluated board-wide over dispatchable cards on every reclaim
 phase, so this should not happen. Check that the running gateway actually
@@ -289,7 +494,7 @@ needs a gateway restart to take effect:
 
 ```bash
 cd /home/serveradmin/.hermes/hermes-agent
-git log -1 --format='%h %s'                       # expected: e1f6421ca8 or later
+git log -1 --format='%h %s'
 systemctl --user show hermes-gateway.service -p ActiveState
 ```
 
@@ -303,7 +508,7 @@ from hermes_cli import kanban_db_dispatch as kd
 c = sqlite3.connect('file:/home/serveradmin/.hermes/kanban/boards/homelab/kanban.db?mode=ro', uri=True)
 c.row_factory = sqlite3.Row
 tid = '<task_id>'
-print('streak   :', kd._rate_limit_streak(c, tid), '/', kd._RATE_LIMIT_RETRY_LIMIT)
+print('streak   :', kd._rate_limit_streak(c, tid), '/', kd._resolve_rate_limit_retry_limit())
 print('candidate:', tid in kd._rate_limit_candidates(c))
 "
 ```
@@ -315,8 +520,58 @@ If the card is `ready`, has a streak at or over the limit, and is a candidate,
 but is still being dispatched — the running gateway is running stale code.
 Restart it (the dispatcher is in-process, so a restart is required).
 
-If the card is `blocked`/`done`/`scheduled`, it is *not* a candidate — that is
-by design, since it will not be re-dispatched.
+### A card is stuck parked and never resumes
+
+The park deadline should have expired. Check it:
+
+```bash
+sqlite3 -header -column \
+  "file:/home/serveradmin/.hermes/kanban/boards/homelab/kanban.db?mode=ro" \
+  "SELECT task_id, id AS run_id,
+          json_extract(metadata,'\$.quota_parked_until') AS parked_until
+     FROM task_runs WHERE task_id = '<task_id>' ORDER BY id DESC LIMIT 3;"
+```
+
+If `parked_until` is in the past and the card is still not dispatched, the
+gateway is running stale code. If `parked_until` keeps moving forward, check
+WHICH it is before assuming the provider is extending its reset time:
+
+```bash
+# How many quota_parked events, and are they all against the same run?
+sqlite3 -header -column \
+  "file:/home/serveradmin/.hermes/kanban/boards/homelab/kanban.db?mode=ro" \
+  "SELECT task_id, COUNT(*) AS parks,
+          COUNT(DISTINCT run_id) AS distinct_runs,
+          MAX(created_at) AS last_park
+     FROM task_events WHERE task_id = '<task_id>' AND kind = 'quota_parked'
+    GROUP BY task_id;"
+```
+
+- **`parks` high, `distinct_runs` = 1** → the **re-park loop**: every tick
+  re-parked the same stale run and pushed the deadline forward a whole park.
+  The card can never dispatch. The fix is the "live park is never extended"
+  guard in `_account_rate_limits()`; until it is loaded, the card must be
+  moved out of `ready` (e.g. to `triage`) to stop the re-park.
+- **`distinct_runs` > 1** → the provider really is extending its reset time.
+  That is the provider-aware behaviour working as designed, and it is bounded
+  at 24 hours per park.
+
+Also confirm the running gateway actually has the fix loaded — a park guard
+that exists in the working tree but not in the booted commit will reproduce
+this exactly:
+
+```bash
+cd /home/serveradmin/.hermes/hermes-agent
+git show HEAD:hermes_cli/kanban_db_dispatch.py \
+  | grep -c "park_until is not None and park_until > int"
+# 0 = the booted commit does NOT have the guard; reload required.
+```
+
+### Hundreds of cards failed and you got one DM instead of hundreds
+
+That is the batched failure notification working as designed. The message
+lists every affected card. Check the per-card detail on the board itself, or
+via the `task_events` table.
 
 ### `RuntimeError: write_txn: already inside a transaction`
 
@@ -325,12 +580,15 @@ sweep's transaction. It must run outside — see *Architecture* above.
 
 ## Dependencies
 
-- `hermes_cli/kanban_db_dispatch.py` — the sweep, the streak counter, and the
-  breaker trip.
+- `hermes_cli/kanban_db_dispatch.py` — the sweep, the streak counter, the park,
+  the provider-aware cooldown, and the respawn-guard check.
 - `hermes_cli/kanban_db.py` — `_record_task_failure`, `consecutive_failures`
   accounting, the respawn cooldown, and `KANBAN_RATE_LIMIT_EXIT_CODE`.
 - `hermes_cli/kanban_db_connect.py` — `write_txn` (IMMEDIATE transactions).
-- `tests/hermes_cli/test_kanban_db.py` — the rate-limit test group.
+- `hermes_cli/config_defaults.py` — the `kanban.*` config block.
+- `gateway/kanban_watchers_notifier.py` — the batched failure notification.
+- `locales/*.yaml` — the `gateway.kanban.ping.failure_batch_header` message.
+- `tests/hermes_cli/test_kanban_quota_park.py` — the park and batching tests.
 
 ## See Also
 
@@ -338,11 +596,18 @@ sweep's transaction. It must run outside — see *Architecture* above.
   can stop a board from dispatching.
 - `docs/wiki/services/managed-worker-cgroup-isolation.md` — keeps dispatcher
   workers out of the gateway's memory cgroup.
-- `Homelab/10-Services/Gateway/managed-worker-cgroup-isolation.md` — vault copy.
+- `docs/wiki/services/kanban-notifier-burst-cap.md` — the notifier burst cap,
+  the removal of failure kinds from the agent wake path, and the stale-import
+  lesson: a committed fix is not a live fix until the long-lived gateway
+  process is replaced.
+- `Homelab/10-Services/Kanban/kanban-rate-limit-retry-budget.md` — vault copy.
+- `Homelab/10-Services/Kanban/kanban-notifier-burst-cap.md` — vault copy of
+  the burst-cap page.
 
 ## Change History
 
 | Date | Change | Commit |
 |---|---|---|
+| 2026-11-29 | **Quota walls PARK instead of giving up** (`t_aa941a8e`). The retry budget no longer trips the circuit breaker; it writes a `quota_parked` event and holds the card with a bounded, provider-aware cooldown derived from the provider's stated reset time ("Limit resets at 00:00"). `_RATE_LIMIT_RETRY_LIMIT` became configurable (`kanban.rate_limit_retry_limit`). Failure notifications are batched per destination — one message per board per interval, not one per card. | `t_aa941a8e` |
 | 2026-11-17 | Budget is now evaluated **board-wide** over dispatchable cards (`ready`, `running`) on every reclaim phase, via `_rate_limit_candidates()`. The first version charged only inside `detect_crashed_workers`, so an already-over-budget card sitting in `ready` was never re-evaluated — the budget bounded only the *next* loop. | `e1f6421ca8` |
 | 2026-11-16 | Bounded rate-limit retry budget added: `_rate_limit_streak()`, `_account_rate_limits()`, `_RATE_LIMIT_RETRY_LIMIT=5`. Fixes the unbounded quota-wall requeue loop on `t_911cf02a` (95 attempts, breaker never tripped). | `ba9fd7de95` |

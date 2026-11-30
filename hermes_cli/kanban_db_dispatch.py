@@ -2198,6 +2198,21 @@ def _account_rate_limits(conn: sqlite3.Connection, task_ids: list) -> list[str]:
             continue
         if streak < rl_limit:
             continue
+        # A card that is ALREADY parked behind a live deadline must not be
+        # parked again: re-parking would (a) write a fresh ``quota_parked``
+        # event on every tick and (b) push the deadline forward forever, so
+        # the card could never reach the provider to find out the wall had
+        # lifted. The guard (``check_respawn_guard``) holds the card until
+        # the deadline elapses; this function must not extend that hold.
+        #
+        # Symptom (2026-11-30): 49 cards spun on the quota-park path, each
+        # re-parked every tick against the SAME stale ``rate_limited`` run —
+        # 109 ``quota_parked`` events per card, no worker attempt since the
+        # original wall. The wall had lifted hours earlier; the cards still
+        # could not dispatch.
+        park_until = _quota_park_deadline(conn, tid)
+        if park_until is not None and park_until > int(time.time()):
+            continue
         # Reuse the last rate-limited run's error text — it names the quota
         # wall and is what the operator needs to see.
         erow = conn.execute(
