@@ -8,6 +8,11 @@
 > in memory — this page's feature is **not live** until the branch is merged to
 > the canonical-deploy branch AND the gateway restarts. Compare the gateway's
 > process start time against the commit time before claiming it is deployed.
+>
+> **Deploy state as of 2026-11-30:** commit `f6fac8bc7a` landed 2026-11-29
+> 16:26 UTC. The gateway (PID 3626360) started 2026-11-30 07:12:59 UTC —
+> *after* the commit — so the feature **is live**. Dispatcher ticks since
+> then report `crashed=0`.
 
 ## Overview
 
@@ -174,6 +179,56 @@ file on disk, and flags an `except` branch that re-imports a module its own
 try body already imported. Wired into `.github/workflows/repo-guards.yml` as
 "Check agent package imports resolve".
 
+#### What the guard does and does not flag
+
+The self-import check fires on the **shape**, not on the absence of the file.
+Both of these fail the build:
+
+```python
+# the module is missing                    # the module EXISTS
+try:                                       try:
+    from agent.interim_message_cap import X     from agent.interim_message_cap import X
+except Exception:                          except Exception:
+    from agent.interim_message_cap import Y     from agent.interim_message_cap import Y
+```
+
+The second case is the subtle one, and it is the case that matters most: the
+defect is that the fallback raises the *same* error the guard was meant to
+absorb. If the guarded import fails for any reason other than "the file is
+absent" — a syntax error in the module, a broken transitive import, a bad
+package install — the fallback fails identically. Gating the check on "the
+file is missing" made the guard blind to the shape the moment the module
+landed: it caught the 2026-11-29 outage and nothing after it.
+
+Two shapes are deliberately **not** flagged:
+
+```python
+# NOT a defect — the fallback uses a DIFFERENT module
+try:
+    from gateway.session_context import publish_session_id
+except Exception:
+    from agent.delegation_context import publish_session_id
+
+# NOT a defect — the handler's import is the FIRST use of the module on most
+# paths, not a re-import of a failed one (this is hermes_cli/main_agent_cmds.py)
+try:
+    if not path.exists():
+        from agent.i18n import t
+except Exception:
+    from agent.i18n import t
+```
+
+The second is the reason the guard only counts imports that are **direct
+statements of the try body**: an import nested inside a conditional runs on a
+different path, so the handler's import of the same module is an independent
+first use. Flagging it would be a false positive, and a guard that cries wolf
+gets turned off.
+
+Both behaviours are pinned by tests in
+`tests/agent/test_interim_message_cap_and_verified_ledger.py`, which recreate
+each shape in a throwaway git checkout and assert on the guard's exit code. A
+guard that passes on everything is not a guard.
+
 ### Run the regression tests
 
 ```bash
@@ -181,7 +236,7 @@ cd ~/.hermes/hermes-agent
 scripts/run_tests.sh tests/agent/test_interim_message_cap_and_verified_ledger.py
 ```
 
-32 passed on 2026-11-29.
+37 passed on 2026-11-30 (32 feature tests + 5 guard-coverage tests).
 
 ### Verify the deploy actually took
 
@@ -254,6 +309,14 @@ The guard only covers `agent.*` imports in tracked production sources. A
 crash from a missing module outside that scope (a plugin, a `gateway.*`
 target) will not be caught. Read the traceback and add the target to
 `CHECKED_ROOTS` if it belongs there.
+
+The guard resolves the **shape** of a self-importing `except` branch, not
+whether the module is present. If the guard passes but the tree still has a
+re-importing fallback, the shape is not the one it detects: the guarded
+import is probably nested inside a conditional rather than being a direct
+statement of the try body. Read the call site — the guard deliberately
+excludes nested imports, because a handler's import of a module the try body
+imported inside a conditional is a first use, not a re-import.
 
 ### Symptom: interims are not being capped
 

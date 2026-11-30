@@ -111,33 +111,52 @@ def _guarded_self_import(tree: ast.AST, target: str) -> list[int]:
     crash: the guarded import failed, the handler re-imported the very module
     that was missing, and the fallback raised the same ModuleNotFoundError.
 
-    Only a handler that re-imports a module ITS OWN try body imported counts.
+    Only a handler that re-imports a module its OWN try body guarded counts.
     A nested try whose handler imports a DIFFERENT module is the normal
     "degrade to the fallback" pattern and is not the defect.
+
+    "Guarded" means the try body imports the module as a DIRECT statement
+    of the try body — that is the import whose failure the handler is
+    catching. An import nested deeper inside the try body (inside an ``if``,
+    a ``for``, a nested ``try``) is not the guarded import: it runs on a
+    different path, so a handler importing the same module is an
+    independent, first-use import rather than a re-import of a failed one.
+
+    That distinction matters. ``hermes_cli/main_agent_cmds.py`` imports
+    ``agent.i18n`` inside a conditional in the try body and imports it again
+    in the handler: the handler's import is the first use of ``agent.i18n``
+    on most paths, not a fallback for a failed one.
     """
-    hits: list[int] = []
+    hits: set[int] = set()
     for node in ast.walk(tree):
         if not isinstance(node, ast.Try):
             continue
-        # Only the try BODY's own imports count. ast.walk() would also descend
-        # into the handlers and their nested try blocks, which would make an
-        # unrelated fallback import look like a self-import.
+        # Only the try BODY's own DIRECT imports count. ast.walk() would also
+        # descend into nested blocks, the handlers, and their nested try
+        # blocks, which would make an unrelated fallback import look like a
+        # self-import.
         body_modules: set[str] = set()
         for statement in node.body:
-            for sub in ast.walk(statement):
-                if isinstance(sub, ast.ImportFrom) and sub.module and not sub.level:
-                    body_modules.add(sub.module)
+            if isinstance(statement, ast.ImportFrom) and statement.module \
+                    and not statement.level:
+                body_modules.add(statement.module)
+            elif isinstance(statement, ast.Import):
+                body_modules.update(alias.name for alias in statement.names)
         if target not in body_modules:
             continue
         for handler in node.handlers:
             for sub in ast.walk(handler):
-                if isinstance(sub, ast.ImportFrom) and sub.module == target:
-                    hits.append(sub.lineno)
+                modules: list[str] = []
+                if isinstance(sub, ast.ImportFrom) and sub.module and not sub.level:
+                    modules.append(sub.module)
                 elif isinstance(sub, ast.Import):
-                    for alias in sub.names:
-                        if alias.name == target:
-                            hits.append(sub.lineno)
-    return hits
+                    modules.extend(alias.name for alias in sub.names)
+                for module in modules:
+                    if module == target:
+                        lineno = getattr(sub, "lineno", None)
+                        if lineno is not None:
+                            hits.add(lineno)
+    return sorted(hits)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -174,16 +193,33 @@ def main(argv: list[str] | None = None) -> int:
             # A syntax error is the linter's problem, not this check's.
             continue
 
+        checked_targets: set[str] = set()
         for lineno, dotted in _imported_modules(tree):
             root = dotted.split(".")[0]
             if root not in CHECKED_ROOTS:
                 continue
             if not _module_exists(repo, dotted):
                 unresolved.append((rel, lineno, dotted))
-                # An except branch re-importing the module that just failed
-                # to import turns a soft degradation into a hard crash.
-                for hit in _guarded_self_import(tree, dotted):
-                    self_imports.append((rel, hit, dotted))
+            # An except branch re-importing the module that just failed
+            # to import turns a soft degradation into a hard crash.
+            #
+            # This is checked for EVERY target, not only the unresolved ones:
+            # the defect is the SHAPE, and it is just as fatal when the module
+            # happens to exist. If the guarded import fails for any reason
+            # other than "the file is absent" (a syntax error in the module, a
+            # broken transitive import, a bad package install), the fallback
+            # raises the identical error and the guard has bought nothing.
+            # Gating this on "the file is missing" made the guard blind to
+            # the shape the moment the module landed — it only caught the
+            # outage, not the recurrence.
+            #
+            # One check per distinct module per file: a file that imports the
+            # same module twice would otherwise report the same hit twice.
+            if dotted in checked_targets:
+                continue
+            checked_targets.add(dotted)
+            for hit in _guarded_self_import(tree, dotted):
+                self_imports.append((rel, hit, dotted))
 
     for rel, lineno, dotted in unresolved:
         print(f"UNRESOLVED IMPORT  {rel}:{lineno}: {dotted}")

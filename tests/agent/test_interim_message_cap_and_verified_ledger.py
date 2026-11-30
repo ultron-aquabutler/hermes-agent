@@ -175,9 +175,140 @@ def test_agent_package_imports_cleanly_in_a_fresh_process():
         capture_output=True,
         text=True,
         timeout=120,
+        check=False,
     )
     assert result.returncode == 0, result.stderr
     assert "ModuleNotFoundError" not in result.stderr
+
+
+# ── the CI guard that keeps the outage shape out ───────────────────────────
+
+
+GUARD_PATH = os.path.join(REPO_ROOT, "scripts", "ci", "check_agent_imports_resolve.py")
+
+_OUTAGE_SHAPE = '''\
+try:
+    from agent.interim_message_cap import interim_message_cap_from_config
+except Exception:
+    from agent.interim_message_cap import DEFAULT_INTERIM_MESSAGE_CAP
+'''
+
+# The handler's import is the FIRST use of the module on most paths, not a
+# fallback for a failed one — the normal "degrade to a different module"
+# pattern, not the defect.
+_LEGITIMATE_FALLBACK = '''\
+try:
+    from gateway.session_context import publish_session_id
+except Exception:
+    from agent.delegation_context import publish_session_id
+'''
+
+# The handler re-imports a module the try body imported inside a conditional.
+# The conditional import runs on a different path, so the handler's import is
+# an independent first use — matching hermes_cli/main_agent_cmds.py.
+_CONDITIONAL_THEN_HANDLER = '''\
+try:
+    if not path.exists():
+        from agent.i18n import t
+except Exception:
+    from agent.i18n import t
+'''
+
+
+def _run_guard_on(tmp_path, files: dict[str, str]):
+    """Run the CI guard against a scratch git checkout and return (rc, stdout)."""
+    import subprocess
+    import sys
+
+    repo = tmp_path / "repo"
+    (repo / "agent").mkdir(parents=True)
+    for rel, body in files.items():
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(body, encoding="utf-8")
+
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "-A"],
+        check=True, capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t",
+         "commit", "-qm", "scratch"],
+        check=True, capture_output=True,
+    )
+
+    result = subprocess.run(
+        [sys.executable, GUARD_PATH, str(repo)],
+        capture_output=True, text=True, timeout=120, check=False,
+    )
+    return result.returncode, result.stdout + result.stderr
+
+
+def test_guard_catches_the_outage_shape_even_when_the_module_exists(tmp_path):
+    """The blind spot this card's guard shipped with, and the fix.
+
+    The guard originally only looked for a self-importing except branch when
+    the imported module was MISSING. That caught the 2026-11-29 outage but
+    nothing else: the moment ``agent/interim_message_cap.py`` landed, the very
+    same shape written into any other module passed CI silently. The defect
+    is the SHAPE, not the absence of the file — a guarded import that fails
+    for any other reason (a syntax error in the module, a broken transitive
+    import) raises the identical error from the fallback.
+    """
+    rc, output = _run_guard_on(tmp_path, {
+        "agent/interim_message_cap.py": "def helper():\n    return 1\n",
+        "agent/caller.py": _OUTAGE_SHAPE,
+    })
+    assert rc == 1, f"guard passed the outage shape:\n{output}"
+    assert "SELF-IMPORT IN EXCEPT" in output, output
+
+
+def test_guard_catches_the_outage_shape_when_the_module_is_missing(tmp_path):
+    """The original case: the imported module was never written."""
+    rc, output = _run_guard_on(tmp_path, {
+        "agent/caller.py": _OUTAGE_SHAPE,
+    })
+    assert rc == 1, f"guard passed the outage shape:\n{output}"
+    assert "UNRESOLVED IMPORT" in output, output
+    assert "SELF-IMPORT IN EXCEPT" in output, output
+
+
+def test_guard_does_not_flag_a_legitimate_fallback_to_a_different_module(tmp_path):
+    """Degrading to a DIFFERENT module is the whole point of a guarded import."""
+    rc, output = _run_guard_on(tmp_path, {
+        "agent/delegation_context.py": "def publish_session_id():\n    return 1\n",
+        "agent/caller.py": _LEGITIMATE_FALLBACK,
+    })
+    assert rc == 0, f"guard flagged a legitimate fallback:\n{output}"
+
+
+def test_guard_does_not_flag_a_conditional_import_reused_in_the_handler(tmp_path):
+    """A handler import that is the FIRST use of the module is not a re-import.
+
+    This is the shape in ``hermes_cli/main_agent_cmds.py``: the try body
+    imports ``agent.i18n`` inside a conditional and the handler imports it
+    again. The handler's import is the first use of ``agent.i18n`` on most
+    paths, so flagging it would be a false positive — and a guard that
+    cries wolf gets turned off.
+    """
+    rc, output = _run_guard_on(tmp_path, {
+        "agent/i18n.py": "def t(*a, **k):\n    return ''\n",
+        "agent/caller.py": _CONDITIONAL_THEN_HANDLER,
+    })
+    assert rc == 0, f"guard flagged a conditional-then-handler import:\n{output}"
+
+
+def test_guard_passes_on_the_real_tree():
+    """The real deployed tree must be clean — no false positives."""
+    import subprocess
+    import sys
+
+    result = subprocess.run(
+        [sys.executable, GUARD_PATH, REPO_ROOT],
+        capture_output=True, text=True, timeout=300, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 # ── verified ledger ────────────────────────────────────────────────────────
