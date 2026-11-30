@@ -16,11 +16,20 @@ from pathlib import Path
 import queue
 import sys
 import threading
+import time
 from hermes_dir_acl import make_user_dir
 
 logger = logging.getLogger(__name__)
 
 _worker_process = False
+
+# A late receipt is retried on a fresh link before the failure becomes sticky. The owner's
+# receipt transaction is idempotent for an exact (execution, sequence, digest) retry -- it
+# returns the stored result instead of applying the operation twice
+# (``hermes_state_runtime.apply_worker_receipt``) -- so a re-send after a late ACK cannot
+# double-write, and a second budget running out still fails honestly.
+RECEIPT_RETRIES = 2
+RECEIPT_RETRY_DELAY_SECONDS = 5.0
 
 
 def is_worker_process():
@@ -368,7 +377,12 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             if self.failure:
                 raise WorkerPersistenceError(self.failure)
             if self.journal['pending']:
-                raise WorkerPersistenceError('pending_receipt')
+                # A pending entry is a write whose ACK was lost, not a refusal: it is still
+                # durable in the journal, ``worker.persist`` resolves the same sequence to the
+                # same receipt, and only then may this call append its own. Refusing here made
+                # one slow owner reply brick the store for the rest of the process, which is how
+                # a lost ACK crashed an otherwise finished turn AND blocked its own recovery.
+                self.retry_pending()
             entry = {'sequence': self.journal['next_sequence'], 'operation': operation, 'payload': payload}
             candidate = json.loads(json.dumps(self.journal))
             candidate['pending'].append(json.loads(json.dumps(entry, allow_nan=False)))
@@ -381,19 +395,47 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             self.journal = candidate
             return self.retry_pending()[0]
 
+    def _persist_entry(self, entry):
+        """Send one journal entry and return its receipt, re-sending only when the RECEIPT was late.
+
+        A late receipt is not a lost write: the owner's receipt transaction is idempotent for an
+        exact (execution, sequence, digest) retry, so re-sending the same entry returns its stored
+        result instead of applying it twice. Any other failure (a refused owner, a broken link, a
+        fenced generation) is raised untouched, as before.
+        """
+        for attempt in range(RECEIPT_RETRIES + 1):
+            try:
+                return self.rpc('worker.persist', **self.scope, **entry)
+            except TimeoutError as exc:
+                if 'worker_receipt_timeout' not in str(exc) or attempt >= RECEIPT_RETRIES:
+                    raise
+                logger.warning('worker receipt late: no answer within the receipt budget for '
+                               'sequence %s; re-sending after %ss (idempotent re-apply)',
+                               entry['sequence'], RECEIPT_RETRY_DELAY_SECONDS)
+                time.sleep(RECEIPT_RETRY_DELAY_SECONDS)
+        raise AssertionError('unreachable')
+
     def retry_pending(self):
         with self.lock:
             results = []
             try:
                 while self.journal['pending']:
                     entry = self.journal['pending'][0]
-                    result = self.rpc('worker.persist', **self.scope, **entry)
+                    result = self._persist_entry(entry)
                     candidate = dict(self.journal, pending=self.journal['pending'][1:])
                     candidate = self._compression_receipt_journal(candidate, result)
                     self._save(candidate)
                     self.scope = candidate['scope']
                     self.journal = candidate
                     results.append(result)
+            except TimeoutError:
+                # The owner can still commit a request whose reply outlived the receive budget,
+                # and a retry of the same sequence resolves to that same receipt. So a timeout is
+                # a transient loss, not a broken store: leave the entry pending for an exact
+                # retry. Latching ``failure`` here was unrecoverable (nothing in a turn clears
+                # it), so every later call failed too -- including the turn-lease acquire that
+                # ``recover_failed_kanban_turns`` needs to save the turn.
+                raise
             except Exception as exc:
                 self.failure = str(exc)
                 raise
@@ -460,7 +502,10 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             if self.failure:
                 raise WorkerPersistenceError(self.failure)
             if self.journal['pending']:
-                raise WorkerPersistenceError('pending_receipt')
+                # The last write's ACK was lost. Try the exact retry once before calling it a
+                # failure: a close-time flush is the last chance to settle the journal, not a
+                # place to refuse, and the retry resolves the original receipt.
+                self.retry_pending()
             return True
 
     def get_session_title(self, session_id):

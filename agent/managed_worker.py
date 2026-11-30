@@ -161,6 +161,12 @@ _INTERRUPTED = object()
 # signals the worker itself). The agent is interrupted at once; cooperative tools get this long.
 ORPHAN_GRACE_SECONDS = 10
 
+# How long the worker waits for the owner's ``{'type': 'finish'}`` after it published its result.
+# Sized like the store's receipt budget (``runtime_session_store._RECEIPT_TIMEOUT_SECONDS``): the
+# owner answers this from the same stalled event loop, so the 30 s literal expired on a load spike
+# and turned a finished turn into ``managed_finish_timeout``.
+FINISH_ACK_SECONDS = float(os.environ.get('HERMES_WORKER_FINISH_ACK_TIMEOUT') or 120.0)
+
 
 def _die_with_owner():
     """Then end this worker and, on POSIX, every descendant still in its process group: the owner
@@ -409,15 +415,26 @@ def execute(frame, channel, holder=None):
             result['_turn_output_tokens'] = max(0, (getattr(agent, 'session_completion_tokens', 0) or 0) - before[1])
             retire_agent(agent)
             agent = None
-            # The auto-title thread bills through this store from a daemon thread; a title landing
-            # after execution.finish is a stale_generation write that fails the close-time flush.
-            from agent.title_generator import wait_for_title_upgrades
-            wait_for_title_upgrades()
-            store.flush_token_counts()
+            # The produced turn is the deliverable: publish it BEFORE the closing bookkeeping, and
+            # let neither a late title upgrade nor a token-count flush discard it. Those ran first
+            # and could raise (worker_receipt_timeout was sticky), so a finished turn exited with
+            # an error frame and the board booked worker_lost instead of the result it had.
             if result.get('final_response') is None and (result.get('interrupted') or result.get('failed')):
                 result['final_response'] = ''
             channel.send('result', result=result_frame(result))
-            if not controls.finish.wait(30):
+            # The auto-title thread bills through this store from a daemon thread; a title landing
+            # after execution.finish is a stale_generation write that fails the close-time flush.
+            with contextlib.suppress(Exception):
+                from agent.title_generator import wait_for_title_upgrades
+                wait_for_title_upgrades()
+            # Token counts are telemetry; the turn's outcome was published above. A close-time
+            # flush asserts that the journal settled -- it is not the turn's verdict, so report it
+            # and carry on rather than turning a finished turn into a lost worker.
+            try:
+                store.flush_token_counts()
+            except Exception:
+                logger.exception('token flush failed at turn end; reporting the result anyway')
+            if not controls.finish.wait(FINISH_ACK_SECONDS):
                 raise ValueError('managed_finish_timeout')
             store.finish()
             channel.send('finished')
@@ -425,11 +442,13 @@ def execute(frame, channel, holder=None):
         unregister_gateway_notify(frame['route'])
         if agent is not None:
             retire_agent(agent)
-        try:
+        with contextlib.suppress(Exception):
+            # A failing close must never replace the turn's outcome: the journal is durable and the
+            # owner reconciles it, while raising here turns an accepted result into a lost worker
+            # (``managed_worker_failed`` -> admission ``unknown`` -> a card booked ``crashed``).
             store.close()
-        finally:
-            with contextlib.suppress(Exception):  # a failing socket close never replaces the turn's outcome
-                rpc.close()
+        with contextlib.suppress(Exception):  # a failing socket close never replaces the turn's outcome
+            rpc.close()
 
 
 def _construct_agent(frame, factory, policy, **kwargs):
