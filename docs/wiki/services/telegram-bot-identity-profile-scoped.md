@@ -2,24 +2,28 @@
 
 > Wiki page for the cross-profile Telegram bot-identity fix.
 >
-> Status: **FIXED AND COMMITTED ON A BRANCH — NOT YET MERGED INTO `canonical-deploy-live`,
-> NOT YET ACTIVE IN THE RUNNING GATEWAY.**
+> Status: **MERGED INTO `canonical-deploy-live` — the tree the gateway executes.
+> NOT YET ACTIVE IN THE RUNNING GATEWAY** (a restart is required, and a restart
+> is human-gated).
 >
-> The fix lives on branch `fix/telegram-bot-token-scope-p2-t_8910ef7b` at commit
-> `9afffd9a1f1343b8ac1bd079731e84ff044e847d` (PHASE 2, card `t_8910ef7b`), which is
-> **1 commit ahead of live** `canonical-deploy-live` (HEAD `4ff80b98d59bb07288c03029cb26d0ddba245121`)
-> — the branch the running gateway executes. Live still carries **both** defects.
+> The fix is commit `5fd18e5579e7fc3cd0a8971f24c61e5dc2626ec3` on
+> `canonical-deploy-live` (PHASE 2, card `t_8910ef7b`), pushed to the fork's
+> `canonical-deploy-live`. It was rebased onto the tip of the remote
+> `canonical-deploy-live` (which carried the sibling `t_ab25bd5a` queue-redelivery
+> work) and re-verified on the rebased tree.
 >
-> The eleven files in `9afffd9a1f` are **byte-identical** to the phase-3 commit
-> `9ba3296b9c` (`fix/telegram-bot-identity-phase3-t_380891bd-live`), which was itself
-> byte-identical in its five source files to the original `55184077da`. Three
-> separate branch tips now carry the same fix; `9afffd9a1f` is the one based on
-> current live HEAD, and it was cherry-picked clean (0 conflicts, 0 conflict markers).
+> The eleven files are **byte-identical** to the phase-3 commit `9ba3296b9c`
+> (`fix/telegram-bot-identity-phase3-t_380891bd-live`), which was itself byte-identical
+> in its five source files to the original `55184077da` — and to the pre-rebase
+> PHASE 2 commit `c8139be7a1`, which is preserved on
+> `fix/telegram-bot-token-scope-p2-t_8910ef7b`. Only `plugins/platforms/telegram/adapter.py`
+> differs between `c8139be7a1` and the landed commit, and that difference is
+> entirely the sibling `t_ab25bd5a` work — the fix's own hunks are identical.
 >
 > Regression on the landed tree: `tests/tools/test_telegram_bot_identity_profile_scoped.py`
 > + `tests/gateway/test_telegram_outbound_bot_id_logged.py` -> **24 passed**, and
 > **RED verified on the unfixed base**: the same two files against `canonical-deploy-live`
-> @ `4ff80b98d5` -> **17 failed, 7 passed**.
+> @ `62fe4a0973` (pre-fix) -> **17 failed, 7 passed**.
 >
 > Obsidian mirror: `Homelab/10-Services/Services/telegram-bot-identity-profile-scoped.md`
 > — the vault copy is the canonical published page and carries the same content.
@@ -99,7 +103,7 @@ both leaks into a mis-post.
 
 ## Architecture
 
-### Before (live, HEAD `4ff80b98d5`)
+### Before (live, pre-fix HEAD `62fe4a0973`)
 
 ```
   routed cron fire (sibling)
@@ -268,6 +272,6 @@ message names the credential, never its value.
   `os.environ` value was already unreachable by the scope-aware reader the send path
   uses (the leak is a latent hazard this page closes at the source).
 - Cards: `t_43eff563` (the parent fix), `t_d7ea1581` (PHASE 1 — live verification),
-  `t_8910ef7b` (PHASE 2 — the landed commit `9afffd9a1f`),
+  `t_8910ef7b` (PHASE 2 — the landed commit `5fd18e5579`),
   `t_380891bd` (PHASE 3 — the bot-id logging), `t_45fa4871` (the earlier, narrower
   attempt), `t_02ebb908` (this port's card).
