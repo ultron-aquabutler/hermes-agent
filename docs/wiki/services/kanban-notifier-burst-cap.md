@@ -26,24 +26,37 @@ produced a *terminal, user-visible* `gave_up` per card, plus a DM per card
 into Bryan's chat.
 
 Measured on the `homelab` board, `gave_up` events by hour (UTC) on 2026-11-29 —
-these reproduce the card body's table exactly:
+the **complete** hour table, every hour that saw any give-up:
 
 | Hour (UTC) | `gave_up` events | Distinct cards |
 |---|---|---|
+| 04 | 1 | 1 |
+| 05 | 5 | 2 |
+| 14 | 90 | 31 |
 | 16 | 0 | 0 |
 | 17 | 22 | 19 |
 | 18 | 151 | 39 |
 | 19 | 300 | 25 |
 | 20 | 301 | 26 |
+| 21 | 140 | 62 |
+| 22 | 45 | 9 |
+| 23 | 46 | 5 |
 
-The **16:00Z–20:10Z** window totals **523 `gave_up` events across 57 cards**;
-the whole of 2026-11-29 UTC totals **1,101 events across 83 cards**. The card
-body's "375 cards gave up in two hours" is the **event** count, not a card
-count — quoting it as a card count overstates the blast radius by an order of
-magnitude. The notification burst is the multiplier: each `gave_up` on a card
+The **16:00:00Z–20:10:00Z** window totals **523 `gave_up` events across 57
+cards**; the whole of 2026-11-29 UTC totals **1,101 events across 83 cards**.
+Note the two distinct windows — the 523/57 figure is bounded at 20:10:00Z, so
+it excludes the 140 events of the 21:00Z hour; counting the five *full* hours
+16–20 instead gives **774 events across 58 cards**. Quote the bounded window
+when the claim says "16:00Z–20:10Z".
+
+The card body's "375 cards gave up in two hours" is the **event** count, not a
+card count — quoting it as a card count overstates the blast radius by an order
+of magnitude. The notification burst is the multiplier: each `gave_up` on a card
 carrying a `kanban_notify_subs` row delivers a notice to that subscription, and
-the `homelab` board had **264 subscriptions at the time of the storm**, all
-pointed at Bryan's DM (`8943042074`).
+the `homelab` board carried **251 subscription rows when the storm began**
+(rows created before 16:00Z on 2026-11-29); the board holds **265 today**, of
+which **259 point at Bryan's DM (`8943042074`)** and **6 at the WallaceArizona
+Services group (`-1004452024623`)**.
 
 Two defects, one shared cause — the dispatcher treated a *provider* event as a
 *card* event:
@@ -437,6 +450,60 @@ gateway is running stale code. If `parked_until` keeps moving forward, the
 provider is extending its reset time — that is the provider-aware behaviour
 working as designed, bounded at 24 hours per park.
 
+### Cards spin on the quota-park path and never reach the provider
+
+**Symptom (2026-11-30, `t_3d00480e`):** 49 cards spun on the quota-park path,
+each re-parked **every tick** against the *same* stale `rate_limited` run —
+**109 `quota_parked` events per card** at the time of the report (**110** on
+the board as of 2026-11-30 07:45Z), and no worker attempt since the original
+wall. The wall had lifted hours earlier, yet the cards still could not
+dispatch.
+
+The cause was a re-park loop: `_park_rate_limited()` stamped a **fresh**
+deadline on every tick, so the deadline always sat in the future and the card
+never got a chance to try the provider again. Two guards now prevent it, and
+both are load-bearing:
+
+- In the park loop, a card that is already parked behind a live deadline is
+  **skipped** — it is neither re-parked nor allowed to push the deadline
+  forward:
+
+  ```python
+  park_until = _quota_park_deadline(conn, tid)
+  if park_until is not None and park_until > int(time.time()):
+      continue
+  ```
+
+- In `check_respawn_guard()`, the park deadline is **consumed** when it
+  elapses, so the card resumes on its own and — if the wall is still up — is
+  parked again with a **fresh** deadline computed from the *new* error text:
+
+  ```python
+  park_until = _quota_park_deadline(conn, task_id)
+  if park_until is not None:
+      if now < park_until:
+          return "quota_parked"
+      _clear_quota_park_deadline(conn, task_id)
+  ```
+
+**Detect it** by counting park events per card over a window — a healthy card
+parks a handful of times, not a hundred:
+
+```bash
+sqlite3 -header -column \
+  "file:/home/serveradmin/.hermes/kanban/boards/homelab/kanban.db?mode=ro" \
+  "SELECT task_id, count(*) AS parks
+     FROM task_events
+    WHERE kind = 'quota_parked'
+      AND created_at > strftime('%s','now') - 21600
+    GROUP BY task_id HAVING parks > 10 ORDER BY parks DESC;"
+```
+
+A high count with **no** intervening `rate_limited` run on the card is the
+signature: the card is being re-parked, never re-dispatched. Fix: restart the
+gateway so the post-fix guards load — the same stale-import trap described
+above.
+
 ### Hundreds of cards failed and you got one DM instead of hundreds
 
 That is the burst cap working as designed. The message lists the affected
@@ -535,6 +602,7 @@ the fix `81 failed, 692 passed, 5 skipped`; committed HEAD without it
 | Date | Change | Commit |
 |---|---|---|
 | 2026-11-30 | **Page published** to the Obsidian vault at `Homelab/10-Services/Kanban/kanban-notifier-burst-cap.md` and verified byte-for-byte against the repo source, on both the vault API and the canonical NFS mount (the vault copy had been stale — it predated the two burst-control auditing subtleties — and was re-published from this file). Every figure on this page was re-verified against the live `homelab` board on 2026-11-30: 159 `gave_up` across 55 cards in the 05:00Z hour; 119 `gave_up` across 56 cards and 56 `quota_parked` between the commit and the restart; last `gave_up` 06:10:43Z; zero `gave_up` after the 06:16:53Z restart; 49 distinct cards parked after it; the 05:42:42Z/05:42:43Z `quota_parked` wave and the 05:43:39Z `gave_up` wave are the **same 50 cards** (identical sets, gap 57 s). Test suites re-run at HEAD: 37 passed. | `ef1c0a928b` |
+| 2026-11-30 | **Figures re-verified against the live `homelab` board** and three claims corrected: (a) the 2026-11-29 `gave_up` hour table is now the **complete** table — the 14:00Z hour (90 events / 31 cards) and the 21, 22 and 23:00Z hours were missing; (b) the subscription count was wrong — the board carried **251** subscription rows when the storm began, not 264, and the rows are **not** all Bryan's DM (**259** of today's **265** point at the DM `8943042074`, **6** at the WA Services group `-1004452024623`); (c) the **16:00Z–20:10Z** window figure was kept but disambiguated — 523 events / 57 cards is the **bounded** window, while the five *full* hours 16–20 give 774 / 58. Added the `t_3d00480e` re-park-loop failure mode (49 cards, ~109 parks each) as a named troubleshooting entry with a detection query, since the code comments it but the page previously only cross-referenced the card. | `0292c13ac5` |
 | 2026-11-30 | **Page created** by @librarian for `t_26b03223`, documenting the doc-in-commit half of `a09c38a3a6`: the notifier burst cap (per-chat cap, provider-incident collapse, member truncation, fingerprint dedupe), the removal of failure kinds from the agent wake path, the run-scoped exit trailer, and the stale-import operational lesson with its measured 2026-11-30 timeline. | `a09c38a3a6` |
 | 2026-11-29 | Quota walls **park** instead of giving up (`t_aa941a8e`). Failure notifications batched per destination. Retry budget made configurable via `kanban.rate_limit_retry_limit`. | `a09c38a3a6` |
 | 2026-11-17 | Budget evaluated **board-wide** over dispatchable cards (`ready`, `running`) on every reclaim phase, via `_rate_limit_candidates()`. | `e1f6421ca8` |
