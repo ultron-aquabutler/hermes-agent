@@ -2523,7 +2523,7 @@ def _record_task_failure(
 
         # Spawn path (release_claim) is still running and also clears claim
         # state; the timeout/crash path already did.
-        conn.execute(
+        cur = conn.execute(
             "UPDATE tasks SET status = 'blocked', "
             + ("claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
                if release_claim else "")
@@ -2531,6 +2531,23 @@ def _record_task_failure(
             "WHERE id = ? AND status IN ('running', 'ready', 'review')",
             (failures, error, task_id),
         )
+        # The card was NOT actually transitioned to ``blocked`` — it was
+        # already there (or in some other non-dispatchable state). Emitting a
+        # ``gave_up`` event now would be a phantom give-up: nothing changed,
+        # the counter did not move, and the card did not become newly failed.
+        #
+        # Symptom (2026-11-30, homelab): a card already ``blocked`` with a
+        # stale ``consecutive_failures`` re-tripped the breaker and emitted
+        # ``gave_up`` again minutes later with NO new run — the breaker
+        # re-read the stale counter and the event was written regardless of
+        # whether the UPDATE had changed anything. That is what sustained the
+        # DM flood: one terminal card, one notification per sweep.
+        #
+        # ``rowcount == 0`` means the status guard rejected the transition.
+        # The card is already terminal-for-dispatch, so the honest report is
+        # "nothing to trip", not "tripped".
+        if cur.rowcount == 0:
+            return False
         payload = {
             "failures": failures,
             "effective_limit": effective_limit,

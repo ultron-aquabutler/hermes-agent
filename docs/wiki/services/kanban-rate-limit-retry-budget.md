@@ -600,6 +600,9 @@ sweep's transaction. It must run outside — see *Architecture* above.
   the removal of failure kinds from the agent wake path, and the stale-import
   lesson: a committed fix is not a live fix until the long-lived gateway
   process is replaced.
+- `docs/wiki/services/kanban-blocked-card-phantom-giveup.md` — the breaker's
+  phantom give-up on an already-`blocked` card, and why the quota-park scope
+  is deliberately NOT widened to `blocked`.
 - `Homelab/10-Services/Kanban/kanban-rate-limit-retry-budget.md` — vault copy.
 - `Homelab/10-Services/Kanban/kanban-notifier-burst-cap.md` — vault copy of
   the burst-cap page.
