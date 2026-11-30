@@ -51,9 +51,9 @@ incrementing the counter each time — not a single re-read of a stale value.
 
 ### What the hypothesis got right
 
-The *mechanism* the hypothesis describes — "a `blocked` card's breaker can
-re-trip and emit `gave_up` again with no new run" — **is real, was still live
-in the current tree, and was still reachable after both landed fixes.**
+The *mechanism* it describes — "a `blocked` card's breaker can re-trip and
+emit `gave_up` again with no new run" — **is real, was still live in the
+current tree, and was still reachable after both landed fixes.**
 
 `_record_task_failure()` flipped a card to `blocked` with:
 
@@ -283,4 +283,4 @@ PY
 
 | Date | Change | Commit |
 |---|---|---|
-| 2026-11-30 | **Page created.** `_record_task_failure()` no longer emits a phantom `gave_up` event on a card that was already `blocked`: the `UPDATE`'s `rowcount` is checked and the function returns `False` ("nothing to trip") when the status guard rejected the transition. The card's premise was **corrected**: the 2026-11-29 storm's 375 `gave_up` events came from the rate-limit give-up path removed by `a09c38a3a65` (the payload keys `rate_limit_retries` / `rate_limit_retry_limit` exist in no current source file), **not** from a stale-counter re-trip. The breaker mechanism the card described *was* real and was fixed. The quota-park scope was **deliberately not widened** to `blocked` — the park keeps the card `ready` and the respawn guard holds it; a `blocked` card tripped for a real reason. 7 new regression tests in `tests/hermes_cli/test_kanban_blocked_breaker_retrip.py`: 2 fail without the fix, all 7 pass with it; 28 pass across the three quota-park suites. The 82 remaining `tests/hermes_cli/` kanban failures are **pre-existing and unrelated** — reverting this fix produces *more* failures in the same files (10 vs 8), and the set difference against a clean-HEAD worktree contains only gateway-restart / spawn-toolset / terminal-cwd tests that reference neither the breaker nor the park. | `d881b72c631` |
+| 2026-11-30 | **Page created.** `_record_task_failure()` no longer emits a phantom `gave_up` event on a card that was already `blocked`: the `UPDATE`'s `rowcount` is checked and the function returns `False` ("nothing to trip") when the status guard rejected the transition. The card's premise was **corrected**: the 2026-11-29 storm's 375 `gave_up` events came from the rate-limit give-up path removed by `a09c38a3a65` (the payload keys `rate_limit_retries` / `rate_limit_retry_limit` exist in no current source file), **not** from a stale-counter re-trip. The breaker mechanism the card described *was* real and was fixed. The quota-park scope was **deliberately not widened** to `blocked` — the park keeps the card `ready` and the respawn guard holds it; a `blocked` card tripped for a real reason. 7 new regression tests in `tests/hermes_cli/test_kanban_blocked_breaker_retrip.py`: 2 fail without the fix, all 7 pass with it; 28 pass across the three quota-park suites. The 82 remaining `tests/hermes_cli/` kanban failures are **pre-existing and unrelated** — reverting this fix produces *more* failures in the same files (10 vs 8), and the set difference against a clean-HEAD worktree contains only gateway-restart / spawn-toolset / terminal-cwd tests that reference neither the breaker nor the park. | `589072ed2d5` |
