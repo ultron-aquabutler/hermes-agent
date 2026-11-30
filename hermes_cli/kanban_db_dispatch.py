@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import re
 import signal
@@ -28,7 +29,10 @@ from typing import Optional
 from typing import TYPE_CHECKING
 
 from hermes_cli import memory_budget as _memory_budget
-from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
+from hermes_cli.quiet_single_query import (
+    KANBAN_WORKER_EXIT_TRAILER,
+    KANBAN_WORKER_EXIT_TRAILER_RUN,
+)
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
@@ -252,7 +256,9 @@ class DispatchResult:
     respawn_guarded: list[tuple[str, str]] = field(default_factory=list)
     """``(task_id, reason)`` skipped by the respawn guard. Reasons:
     ``"blocker_auth"`` (auth pattern in ``last_failure_error`` — surfaces for a
-    human; retrying will not help), ``"quota_cooldown"`` (quota/billing/rate
+    human; retrying will not help), ``"quota_parked"`` (card parked behind a
+    provider quota wall until the provider's stated reset time; bounded and
+    self-releasing — NOT a failure), ``"quota_cooldown"`` (quota/billing/rate
     text from a crashed worker; transient — wait
     ``DEFAULT_QUOTA_BLOCK_SECONDS`` then probe), ``"rate_limit_cooldown"``
     (latest run ``rate_limited`` within the rate-limit cooldown;
@@ -263,6 +269,11 @@ class DispatchResult:
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released to ``ready`` WITHOUT counting
     a failure — a long quota window must never trip the circuit breaker."""
+    quota_parked: list[str] = field(default_factory=list)
+    """Task ids PARKED behind a provider quota wall because they exhausted their
+    rate-limit retry budget. The card is NOT failed and NOT given up: it stays
+    ``ready`` and resumes on its own when the provider's stated reset time
+    arrives (t_aa941a8e)."""
     skipped_locked: bool = False
     """True when another process held the board's dispatch lock: this tick did
     no DB writes; the lock holder is making progress on the same board."""
@@ -291,6 +302,11 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
             counts[reason] = counts.get(reason, 0) + 1
         if res.rate_limited:
             counts["rate_limited"] = counts.get("rate_limited", 0) + len(res.rate_limited)
+        if res.quota_parked:
+            # Parked cards are NOT failures and NOT a stuck dispatcher — but a
+            # provider wall parking the whole board IS the reason no work is
+            # flowing, so it belongs in the one-line suppression summary.
+            counts["quota_parked"] = counts.get("quota_parked", 0) + len(res.quota_parked)
         if res.skipped_locked:
             counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
         if res.memory_pressure:
@@ -379,21 +395,75 @@ _EXIT_TRAILER_RE = re.compile(
     r"^" + re.escape(KANBAN_WORKER_EXIT_TRAILER) + r"(\d+)\s*$", re.MULTILINE,
 )
 
+# A run-stamped trailer: ``[kanban-worker-exit] rc=<code> run=<id>``. The run id is what makes
+# the witness self-identifying -- the per-task log is shared by every run of the card.
+_EXIT_TRAILER_STAMPED_RE = re.compile(
+    r"^" + re.escape(KANBAN_WORKER_EXIT_TRAILER) + r"(\d+)"
+    + re.escape(KANBAN_WORKER_EXIT_TRAILER_RUN) + r"(\d+)\s*$",
+    re.MULTILINE,
+)
 
-def _worker_log_exit_code(task_id: str, board: Optional[str] = None) -> Optional[int]:
-    """Exit code from the trailer the worker CLI wrote to its own log; None when absent.
+
+def _worker_log_exit_code(
+    task_id: str, board: Optional[str] = None, *, run_id: Optional[int] = None,
+    runs_before: int = 0,
+) -> Optional[int]:
+    """Exit code from the trailer THIS run wrote to its own log; None when absent.
 
     The durable twin of ``_recent_worker_exits``: written by the worker itself
     (``hermes_cli.quiet_single_query.exit_single_query``), so it is there whether
-    or not the process running this sweep ever reaped the worker. Last trailer
-    wins — the log is append-mode across re-runs.
+    or not the process running this sweep ever reaped the worker.
+
+    The per-task log is append-mode and SHARED by every run of the card, so the
+    trailer that matters is the one belonging to the run being classified. A
+    trailer carries its run id (``[kanban-worker-exit] rc=<code> run=<id>``); a
+    trailer written by a DIFFERENT run is ignored, because booking it would
+    attribute another run's exit -- and its output -- to this one.
+
+    Without that scoping a re-run inherits the previous run's trailer: a run
+    that died silently (killed, OOM, no exit epilogue) leaves no trailer of its
+    own and is booked with the previous run's ``rc=0``, i.e. a confident
+    false-success that also flatters the dispatcher's ``crashed=N`` counter.
+
+    Legacy trailers (written before the run id was stamped) carry no run id, so
+    there is no way to tell WHICH run wrote one. They are accepted ONLY when
+    this is the card's FIRST run (``runs_before == 0``): then the card has had
+    exactly one run and exactly one plausible witness, and refusing it would
+    lose a real exit code. On any later run an unstamped trailer belongs to some
+    earlier run and is refused rather than guessed at -- the honest answer for a
+    run that left no evidence of its own is "no exit code", which books it as a
+    plain crash.
+
+    Once any stamped trailer exists, the stamp is authoritative: an unstamped
+    trailer beside it is stale evidence, not a witness for this run.
+
+    Measured (t_d0a68830 / t_d8d6c78f): runs 41225, 41248, 41253, 41322, 41338
+    and 41360 were each booked with a trailer written by an EARLIER run of the
+    same card, so a silent death was reported as a clean protocol violation.
     """
     try:
         raw = _kb.read_worker_log(task_id, tail_bytes=4000, board=board)
     except Exception:
         return None
-    matches = _EXIT_TRAILER_RE.findall(raw or "")
-    return int(matches[-1]) if matches else None
+    raw = raw or ""
+    stamped = _EXIT_TRAILER_STAMPED_RE.findall(raw)
+    if stamped:
+        if run_id is None:
+            # No run to match against: the newest stamped trailer is the best
+            # available witness, but only if every stamped trailer agrees.
+            codes = {code for code, _ in stamped}
+            return int(stamped[-1][0]) if len(codes) == 1 else None
+        for code, trailer_run in reversed(stamped):
+            if str(run_id) == trailer_run:
+                return int(code)
+        # A stamped trailer exists but none belongs to this run: this run left
+        # no trailer of its own. Report nothing rather than another run's exit.
+        return None
+    legacy = _EXIT_TRAILER_RE.findall(raw)
+    if legacy and runs_before == 0:
+        # The card's first run: the only trailer in the log can only be its own.
+        return int(legacy[-1])
+    return None
 
 
 def reap_worker_zombies() -> list[int]:
@@ -1235,18 +1305,66 @@ _PROTOCOL_VIOLATION_SCAN_LIMIT = 50
 # The fix is a BOUNDED rate-limit streak, deliberately separate from both
 # ``consecutive_failures`` and the protocol-violation budget: a quota wall says
 # nothing about the card's quality, but an UNBOUNDED retry against the same
-# wall says the card can never be completed by retrying. After
-# ``_RATE_LIMIT_RETRY_LIMIT`` consecutive rate-limited requeues the breaker
-# trips and the card is surfaced for a human.
+# wall says the card can never be completed by retrying.
 #
 # The streak counts CONSECUTIVE rate-limited requeues only. Any other closed
 # run (a success, a crash, a protocol violation) breaks it, so a card that
 # genuinely recovers resets its budget instead of carrying the old count
 # forward forever. That is the same shape as ``_protocol_violation_streak``.
-_RATE_LIMIT_RETRY_LIMIT = 5
+#
+# The budget no longer ENDS the card. It used to: after this many consecutive
+# rate-limited requeues the breaker tripped, the card was flipped to
+# ``blocked`` + ``gave_up``, and every one of those cards fired a per-card
+# notification. Measured 2026-11-29 17:00-20:10Z (t_aa941a8e): a single
+# MiniMax quota wall produced 375 ``gave_up`` events on the homelab board in
+# two hours, and homelab alone carries 264 notification subscriptions -- so
+# 264 DMs into Bryan's chat for ONE provider outage. A quota wall is not the
+# card's failure and it is not terminal: the provider resets. So the budget is
+# now the length of the PARK, not a trip to give-up (see
+# ``_park_rate_limited``).
+#
+# Configurable via ``kanban.rate_limit_retry_limit`` (or the
+# ``HERMES_KANBAN_RATE_LIMIT_RETRY_LIMIT`` env override); ``0`` disables the
+# park entirely (cards retry on every cooldown expiry, the historical
+# unbounded behaviour).
+DEFAULT_RATE_LIMIT_RETRY_LIMIT = 5
 
 # Closed runs to walk when counting the rate-limit streak.
 _RATE_LIMIT_SCAN_LIMIT = 50
+
+
+def _resolve_rate_limit_retry_limit() -> int:
+    """``kanban.rate_limit_retry_limit`` / ``HERMES_KANBAN_RATE_LIMIT_RETRY_LIMIT``.
+
+    The number of consecutive rate-limited requeues a card tolerates before it
+    is PARKED (not given up) for a longer, provider-aware cooldown. Config
+    wins over env; env wins over the default. A read failure falls back to the
+    default rather than parking or un-parking on a guess.
+    """
+    env_value = _kb._env_int("HERMES_KANBAN_RATE_LIMIT_RETRY_LIMIT", DEFAULT_RATE_LIMIT_RETRY_LIMIT)
+    try:
+        from hermes_cli.config_effective import load_user_config_effective
+        cfg = load_user_config_effective(fail_closed=True) or {}
+    except Exception as exc:
+        _kb._log.warning(
+            "kanban: could not read kanban.rate_limit_retry_limit (%s: %s) — using the default (%d)",
+            type(exc).__name__, exc, env_value,
+        )
+        return env_value
+    kanban_cfg = cfg.get("kanban") if isinstance(cfg, dict) else None
+    if not isinstance(kanban_cfg, Mapping) or "rate_limit_retry_limit" not in kanban_cfg:
+        return env_value
+    raw = kanban_cfg["rate_limit_retry_limit"]
+    if raw is None:
+        return env_value
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        _kb._log.warning(
+            "kanban: kanban.rate_limit_retry_limit=%r is not an integer — using the default (%d)",
+            raw, env_value,
+        )
+        return env_value
 
 
 def _rate_limit_streak(conn: sqlite3.Connection, task_id: str) -> int:
@@ -1271,6 +1389,199 @@ def _rate_limit_streak(conn: sqlite3.Connection, task_id: str) -> int:
             continue
         break
     return streak
+
+
+# ---------------------------------------------------------------------------
+# Provider-aware park duration
+# ---------------------------------------------------------------------------
+#
+# A quota wall names its own recovery time: MiniMax answers a 429 with
+# "Token Plan usage limit reached (2056) ... Limit resets at 00:00", and other
+# providers say the same thing in their own words. Parking every card for a
+# fixed guess either wastes the window (probe too late) or burns the budget
+# (probe too early, straight back into the wall).
+#
+# So the park duration is DERIVED from the provider's stated reset when the
+# error text carries one, and falls back to a bounded default when it does
+# not. Either way the park is BOUNDED: a card parked behind a quota wall must
+# be able to come back on its own, which is the other half of this fix
+# (t_3d00480e parks cards FOREVER on stale quota text; the two together define
+# "park with a bounded, provider-aware cooldown").
+
+# "Limit resets at 00:00", "resets at 15:30", "resets at 7:05 PM", "reset at
+# 00:00:00". The clock time is what matters; the surrounding prose varies.
+_QUOTA_RESET_RE = re.compile(
+    r"resets?\s+(?:at\s+)?"
+    r"(?P<clock>\d{1,2}:\d{2}(?::\d{2})?\s*(?:[ap]\.?m\.?)?)",
+    re.IGNORECASE,
+)
+
+# A reset stated as a RELATIVE time ("resets in 42 minutes", "try again in 2h").
+_QUOTA_RESET_RELATIVE_RE = re.compile(
+    r"resets?\s+(?:in|after)\s+"
+    r"(?P<hours>\d+)\s*(?:h|hr|hours?)\b"
+    r"(?:\s*(?:and\s*)?(?P<minutes>\d+)\s*(?:m|min|mins|minutes?)\b)?"
+    r"|"
+    r"resets?\s+(?:in|after)\s+(?P<minutes_only>\d+)\s*(?:m|min|mins|minutes?)\b",
+    re.IGNORECASE,
+)
+
+# How far ahead of the stated reset a card may be re-probed. A little slack so
+# the provider's own clock skew (and our own tick granularity) does not send us
+# back into a wall that has not lifted yet.
+_QUOTA_RESET_SLACK_SECONDS = 60
+
+# Upper bound on a derived reset. A provider that says "resets at 23:59" when
+# the wall hit at 00:01 means "tomorrow" — 24h is the longest sensible park.
+# A provider naming a reset a week out is mis-parsing, not scheduling.
+_QUOTA_MAX_PARK_SECONDS = 24 * 3600
+
+# Lower bound: never park for less than the ordinary rate-limit cooldown, or
+# the "bounded park" degenerates into a hot retry against the same wall.
+_QUOTA_MIN_PARK_SECONDS = 60
+
+
+def _parse_quota_reset_seconds(error_text: str, *, now: Optional[float] = None) -> Optional[int]:
+    """Seconds until the provider's stated quota reset, or None if it states none.
+
+    Understands the two shapes providers actually use:
+
+    * a CLOCK time — "Limit resets at 00:00", "resets at 3:30 PM" — which is
+      resolved against the CURRENT day, rolling to tomorrow when the clock time
+      has already passed today;
+    * a RELATIVE time — "resets in 42 minutes", "try again in 2 hours" —
+      which is used directly.
+
+    Returns None when the text carries no usable reset time, so the caller can
+    fall back to its bounded default. Never returns a non-positive value: a
+    reset time that has just passed still means "the next one", so the clock
+    shape rolls forward a day.
+    """
+    if not error_text:
+        return None
+    now = time.time() if now is None else now
+
+    rel = _QUOTA_RESET_RELATIVE_RE.search(error_text)
+    if rel:
+        hours = int(rel.group("hours") or 0)
+        minutes = int(rel.group("minutes") or rel.group("minutes_only") or 0)
+        seconds = hours * 3600 + minutes * 60
+        if seconds > 0:
+            return min(seconds + _QUOTA_RESET_SLACK_SECONDS, _QUOTA_MAX_PARK_SECONDS)
+
+    clock = _QUOTA_RESET_RE.search(error_text)
+    if not clock:
+        return None
+    raw = clock.group("clock").strip().lower()
+    meridiem = ""
+    for marker in ("am", "pm"):
+        if re.search(rf"\b{marker}\b", raw):
+            meridiem = marker
+            break
+    raw = re.sub(r"\s*[ap]\.?m\.?\s*$", "", raw).strip()
+    parts = raw.split(":")
+    try:
+        hour = int(parts[0])
+        minute = int(parts[1]) if len(parts) > 1 else 0
+        second = int(parts[2]) if len(parts) > 2 else 0
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):
+        return None
+    if meridiem == "pm" and hour < 12:
+        hour += 12
+    elif meridiem == "am" and hour == 12:
+        hour = 0
+
+    local = time.localtime(now)
+    midnight = time.mktime((local.tm_year, local.tm_mon, local.tm_mday, 0, 0, 0, 0, 0, -1))
+    target = midnight + hour * 3600 + minute * 60 + second
+    # A reset time already past today means the NEXT one — the provider names
+    # the boundary the quota lifts at, and it has not lifted yet.
+    if target <= now:
+        target += 24 * 3600
+    seconds = int(target - now) + _QUOTA_RESET_SLACK_SECONDS
+    return min(max(seconds, _QUOTA_MIN_PARK_SECONDS), _QUOTA_MAX_PARK_SECONDS)
+
+
+def _park_seconds_for_quota(error_text: str, *, now: Optional[float] = None) -> int:
+    """How long to park a card behind a quota wall: the provider's own reset if
+    it names one, else a bounded default.
+
+    The default is deliberately generous (one hour) because the whole point is
+    that the wall is a PROVIDER event, not a card event: cards parked for an
+    hour behind a wall that lifts in ten minutes cost nothing (they are parked,
+    not failed), while cards parked for five minutes against a wall that says
+    "resets at midnight" burn a worker slot and a full card context reload
+    every five minutes for hours.
+    """
+    derived = _parse_quota_reset_seconds(error_text, now=now)
+    if derived is not None:
+        return derived
+    return _kb._env_int(
+        "HERMES_KANBAN_QUOTA_PARK_SECONDS", DEFAULT_QUOTA_PARK_SECONDS,
+    )
+
+
+DEFAULT_QUOTA_PARK_SECONDS = 3600  # 1 hour
+
+
+def _quota_park_deadline(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
+    """The card's quota-park deadline (epoch seconds), or None if it is not parked.
+
+    Read from the metadata of the card's most recent ``rate_limited`` run —
+    that run is already the card's authoritative record of "the last thing that
+    happened was a quota wall", and the park deadline was stamped onto it when
+    the card was parked. Reading it from there means the park needs no schema
+    change and cannot drift from the run that caused it.
+
+    A card whose most recent rate-limited run predates the park (a NEWER run
+    of any other outcome happened since) is not parked: the park was consumed
+    by that run.
+    """
+    row = conn.execute(
+        "SELECT metadata FROM task_runs WHERE task_id = ? AND outcome = 'rate_limited' "
+        "ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    meta = _kb._json_dict(row["metadata"])
+    raw = meta.get("quota_parked_until")
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _clear_quota_park_deadline(conn: sqlite3.Connection, task_id: str) -> None:
+    """Consume a card's quota-park deadline once it has elapsed.
+
+    Removes the stamp from the run metadata so the card is free to be
+    dispatched. If the wall is still up, the next rate-limited requeue grows
+    the streak and parks the card again with a FRESH deadline computed from
+    the new error text — so a provider that keeps extending its reset time
+    keeps the card parked longer, and a provider that recovers lets it through.
+    """
+    row = conn.execute(
+        "SELECT id, metadata FROM task_runs WHERE task_id = ? AND outcome = 'rate_limited' "
+        "ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return
+    meta = dict(_kb._json_dict(row["metadata"]))
+    if "quota_parked_until" not in meta:
+        return
+    meta.pop("quota_parked_until", None)
+    meta.pop("quota_park_seconds", None)
+    with _kb.write_txn(conn):
+        conn.execute(
+            "UPDATE task_runs SET metadata = ? WHERE id = ?",
+            (json.dumps(meta), int(row["id"])),
+        )
 
 
 def _protocol_violation_streak(conn: sqlite3.Connection, task_id: str) -> int:
@@ -1385,7 +1696,62 @@ def _log_noise_prefixes() -> tuple[str, ...]:
     return ("session_id:", "Query:", t("cli.chat.initializing_agent"))
 
 
-def _worker_final_output(task_id: str, board: Optional[str] = None) -> str:
+def _slice_log_for_run(raw: str, run_id: int, run_ordinal: int = 0) -> str:
+    """The part of the shared per-task log that belongs to one run alone.
+
+    The log is append-mode and every run of the card writes into it, in order:
+    a run's output, then that run's trailer. So the output of run N is the text
+    between run N-1's trailer and run N's trailer.
+
+    A run that died silently leaves NO trailer of its own, so the slice is the
+    text after the previous run's trailer and before the NEXT run's trailer (or
+    the end of the log). Anything the previous run wrote is therefore excluded --
+    which is the whole point: without this, a silent run is quoted the previous
+    run's last words as its own explanation.
+
+    Stamped trailers carry their run id, so the boundary is found by identity.
+    Legacy (unstamped) trailers carry none, but they were appended in run order,
+    so the ``run_ordinal``-th trailer of the log belongs to the ``run_ordinal``-th
+    run of the card. That is the best a legacy log allows, and it is exact as
+    long as every run of the card reached its exit epilogue -- a run that did not
+    is simply skipped by the ordinal, and the slice lands on the wrong run
+    rather than on no run. Legacy logs are the ones this fix cannot fully rescue.
+
+    A log with no trailer at all is returned unchanged: there is no boundary to
+    slice on, and the whole log is the only diagnostic there is.
+    """
+    stamps = list(_EXIT_TRAILER_STAMPED_RE.finditer(raw))
+    legacy = list(_EXIT_TRAILER_RE.finditer(raw))
+    target = str(run_id)
+
+    if stamps:
+        # Stamped trailers: find this run's own by identity.
+        for index, match in enumerate(stamps):
+            if match.group(2) == target:
+                end = match.start()
+                start = stamps[index - 1].end() if index > 0 else 0
+                return raw[start:end]
+        # This run left no trailer of its own (a silent death): its slice runs
+        # from the previous run's trailer up to the NEXT run's trailer, or the end.
+        start = stamps[-1].end()
+        return raw[start:]
+
+    if legacy:
+        # Legacy trailers: positional. Trailer i ends run i (run ordinal i).
+        index = run_ordinal
+        if 0 <= index < len(legacy):
+            end = legacy[index].start()
+            start = legacy[index - 1].end() if index > 0 else 0
+            return raw[start:end]
+        # The run has no trailer of its own: everything after the last trailer.
+        return raw[legacy[-1].end():]
+    return raw
+
+
+def _worker_final_output(
+    task_id: str, board: Optional[str] = None, *, run_id: Optional[int] = None,
+    run_ordinal: int = 0,
+) -> str:
     """Best-effort read of a dead worker's last printed text, for the board diagnostic.
 
     A ``chat -q`` worker's stdout/stderr are redirected to its per-task log
@@ -1399,6 +1765,11 @@ def _worker_final_output(task_id: str, board: Optional[str] = None) -> str:
     ``board`` must come from the dispatching tick: ambient current-board resolution
     is wrong for every board but the one the dispatcher thread happens to call
     "current", so the log would silently not be found.
+
+    ``run_id`` scopes the slice to THIS run: the log is shared by every run of the
+    card, so a run that produced no output of its own would otherwise inherit the
+    PREVIOUS run's last words and quote them as its own explanation (t_d0a68830
+    runs 41248/41253).
     """
     try:
         raw = _kb.read_worker_log(task_id, tail_bytes=4000, board=board)
@@ -1406,6 +1777,10 @@ def _worker_final_output(task_id: str, board: Optional[str] = None) -> str:
         return ""
     if not raw:
         return ""
+    # Slice BEFORE stripping: the trailer lines are the run boundaries.
+    if run_id is not None:
+        raw = _slice_log_for_run(raw, run_id, run_ordinal)
+    raw = _EXIT_TRAILER_STAMPED_RE.sub("", raw)
     raw = _EXIT_TRAILER_RE.sub("", raw)
     cut = raw.rfind(_exit_summary_marker())
     if cut != -1:
@@ -1442,17 +1817,33 @@ class _DeadWorker:
 
 def _classify_dead_worker(
     pid: int, claimer: Optional[str], exit_code=None, *, task_id: Optional[str] = None,
-    board: Optional[str] = None,
+    board: Optional[str] = None, run_id: Optional[int] = None, runs_before: int = 0,
 ) -> _DeadWorker:
     """Map a dead worker's reaped exit status to its reclaim bookkeeping.
 
     A clean exit or a crash carries the worker's own last output (``worker_output``
     in the event payload, appended to the error text) so the board and the retry
     worker see WHY instead of a bare label; a rate-limited requeue does not need it.
+
+    ``run_id`` is the run the dead pid belonged to. The per-task log is shared by every
+    run of the card, so the trailer and the final output are matched against THIS run's
+    identity -- otherwise a silent death inherits the previous run's exit code and
+    output (t_d0a68830).
+
+    ``runs_before`` is how many runs this card had BEFORE the dead one. It plays two
+    roles: it is the run's ordinal (so a legacy, unstamped trailer can be matched by
+    POSITION -- the only way a log without run ids can be sliced), and it decides
+    whether an unstamped trailer can be trusted as this run's own at all (only on the
+    card's first run is there exactly one plausible witness).
     """
-    dead = _classify_dead_worker_exit(pid, claimer, exit_code, task_id=task_id, board=board)
+    dead = _classify_dead_worker_exit(
+        pid, claimer, exit_code, task_id=task_id, board=board, run_id=run_id,
+        runs_before=runs_before,
+    )
     if task_id and not dead.rate_limited:
-        worker_output = _worker_final_output(task_id, board=board)
+        worker_output = _worker_final_output(
+            task_id, board=board, run_id=run_id, run_ordinal=runs_before,
+        )
         if worker_output:
             dead.error_text += f"{WORKER_OUTPUT_SEP}{worker_output!r}"
             dead.event_payload["worker_output"] = worker_output
@@ -1466,6 +1857,8 @@ def _classify_dead_worker_exit(
     *,
     task_id: Optional[str] = None,
     board: Optional[str] = None,
+    run_id: Optional[int] = None,
+    runs_before: int = 0,
 ) -> _DeadWorker:
     """Exit status -> reclaim bookkeeping, before the worker's own words are folded in.
 
@@ -1474,13 +1867,17 @@ def _classify_dead_worker_exit(
     registry only knows children of THIS process; a per-tick dispatcher reads the exit trailer
     the worker left in its log instead, so the same death gets the same booking (protocol
     violation / rate-limit requeue / crash) as under the gateway-embedded dispatcher. A worker
-    that never reached its exit epilogue (killed, OOM) leaves no trailer and stays a plain crash.
+    that never reached its exit epilogue (killed, OOM) leaves no trailer and stays a plain crash
+    -- and the trailer it leaves is matched by RUN, so a re-run cannot inherit the previous
+    run's ``rc=0``.
     """
     kind, code = _classify_worker_exit(pid)
     if exit_code is not None:
         kind, code = _exit_code_kind(int(exit_code))
     elif kind == "unknown" and task_id:
-        logged = _worker_log_exit_code(task_id, board=board)
+        logged = _worker_log_exit_code(
+            task_id, board=board, run_id=run_id, runs_before=runs_before,
+        )
         if logged is not None:
             kind, code = _exit_code_kind(logged)
     if kind == "clean_exit":
@@ -1549,7 +1946,8 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
     sweep = _CrashSweep()
     with _kb.write_txn(conn):
         rows = conn.execute(
-            "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee "
+            "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee, "
+            "current_run_id "
             "FROM tasks "
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
@@ -1574,7 +1972,17 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             pid = int(row["worker_pid"])
             # A managed run's authority-recorded exit (its bound interpreter's, under this claim).
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
-            dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
+            run_id = _kb._row_get(row, "current_run_id")
+            # How many runs this card had BEFORE the dead one: an unstamped (legacy)
+            # trailer is only this run's own if the card had no earlier run.
+            runs_before = conn.execute(
+                "SELECT COUNT(*) FROM task_runs WHERE task_id=? AND id < ?",
+                (row["id"], int(run_id) if run_id is not None else 0),
+            ).fetchone()[0]
+            dead = _classify_dead_worker(
+                pid, row["claim_lock"], exit_code, task_id=row["id"], board=board,
+                run_id=run_id, runs_before=int(runs_before or 0),
+            )
             apply_attempt_note(conn, row["id"], pid, dead)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
@@ -1742,27 +2150,37 @@ def _rate_limit_candidates(conn: sqlite3.Connection) -> list[str]:
 
 
 def _account_rate_limits(conn: sqlite3.Connection, task_ids: list) -> list[str]:
-    """Charge each rate-limited requeue against a BOUNDED retry budget.
+    """PARK each rate-limited card that has exhausted its retry budget.
 
     A quota wall is not the worker's fault, so the rate-limit requeue path
-    deliberately does NOT charge ``consecutive_failures`` and the ordinary
-    breaker never sees it. That made the path UNBOUNDED: a card parked behind
-    a quota wall was released to ``ready`` forever and re-dispatched on every
-    cooldown expiry, each attempt reloading the full card + repo context into
-    the assignee's profile. Observed: t_911cf02a — 95 attempts (76
-    rate_limited), ``consecutive_failures`` still 1, ~5.8M input tokens burned
-    in the default profile over 3 days.
+    deliberately does NOT charge ``consecutive_failures``. The budget exists so
+    the path is not UNBOUNDED: a card parked behind a quota wall was otherwise
+    released to ``ready`` forever and re-dispatched on every cooldown expiry,
+    each attempt reloading the full card + repo context into the assignee's
+    profile. Observed: t_911cf02a — 95 attempts (76 rate_limited),
+    ``consecutive_failures`` still 1, ~5.8M input tokens burned in the default
+    profile over 3 days.
 
-    After ``_RATE_LIMIT_RETRY_LIMIT`` CONSECUTIVE rate-limited requeues the
-    card cannot be completed by retrying, so the breaker trips and the card is
-    surfaced for a human. The budget is a CONSECUTIVE streak: any other closed
-    run (success, crash, protocol violation) breaks it, so a card that
-    genuinely recovers resets its budget.
+    What the budget does NOT do is END the card. It used to: the breaker
+    tripped, the card was flipped to ``blocked`` + ``gave_up``, and every one of
+    those cards fired a per-card notification. Measured 2026-11-29 17:00-20:10Z
+    (t_aa941a8e): one MiniMax quota wall produced 375 ``gave_up`` events on the
+    homelab board in two hours, against 264 notification subscriptions — 264
+    DMs into Bryan's chat for a single provider outage. A quota wall is not the
+    card's failure and it is not terminal: the provider resets.
+
+    So the budget now PARKs the card: the card stays ``ready``, a
+    ``quota_parked`` event records the deadline, and the respawn guard holds the
+    card until that deadline. The deadline is the provider's OWN stated reset
+    when the error text names one ("Limit resets at 00:00"), else a bounded
+    default. The park is therefore bounded AND provider-aware: it comes back on
+    its own, and it comes back when the provider says it will.
 
     Per-task ``max_retries`` overrides the default limit, matching the
     protocol-violation budget.
     """
-    auto_blocked: list[str] = []
+    parked: list[str] = []
+    default_limit = _resolve_rate_limit_retry_limit()
     for tid in task_ids:
         streak = _rate_limit_streak(conn, tid)
         if streak <= 0:
@@ -1773,9 +2191,11 @@ def _account_rate_limits(conn: sqlite3.Connection, task_ids: list) -> list[str]:
         if trow is None:
             continue  # task deleted mid-loop
         task_override = _kb._row_get(trow, "max_retries")
-        rl_limit = (
-            int(task_override) if task_override is not None else _RATE_LIMIT_RETRY_LIMIT
-        )
+        rl_limit = int(task_override) if task_override is not None else default_limit
+        if rl_limit <= 0:
+            # Park disabled: cards retry on every cooldown expiry (the
+            # historical unbounded behaviour, restored deliberately).
+            continue
         if streak < rl_limit:
             continue
         # Reuse the last rate-limited run's error text — it names the quota
@@ -1786,22 +2206,80 @@ def _account_rate_limits(conn: sqlite3.Connection, task_ids: list) -> list[str]:
             (tid,),
         ).fetchone()
         error_text = (erow["error"] if erow else None) or "rate limited (quota wall)"
-        tripped = _record_task_failure(
-            conn, tid,
-            error=error_text,
-            outcome="rate_limited",
-            failure_limit=rl_limit,
-            force_trip=True,
-            release_claim=False,
-            end_run=False,
-            event_payload_extra={
-                "rate_limit_retries": streak,
-                "rate_limit_retry_limit": rl_limit,
-            },
-        )
-        if tripped:
-            auto_blocked.append(tid)
-    return auto_blocked
+        if _park_rate_limited(conn, tid, error_text, streak=streak, limit=rl_limit):
+            parked.append(tid)
+    return parked
+
+
+def _park_rate_limited(
+    conn: sqlite3.Connection,
+    task_id: str,
+    error_text: str,
+    *,
+    streak: int,
+    limit: int,
+) -> bool:
+    """Park one card behind a quota wall until a bounded, provider-aware deadline.
+
+    Writes a ``quota_parked`` event and leaves the card dispatchable (``ready``).
+    The deadline is recorded in the event payload AND on the card's most recent
+    rate-limited run metadata, so the respawn guard can find it without a
+    schema change.
+
+    The event is deliberately NOT a ``gave_up``: ``gave_up`` is a terminal
+    outcome that the notifier treats as a user-visible failure, and a quota
+    wall is not one. ``quota_parked`` is a provider event — silent per-card,
+    aggregated by the notifier.
+    """
+    now = int(time.time())
+    park_seconds = _park_seconds_for_quota(error_text, now=now)
+    until = now + park_seconds
+    payload = {
+        "streak": streak,
+        "retry_limit": limit,
+        "park_seconds": park_seconds,
+        "parked_until": until,
+        "error": (error_text or "")[:500],
+        "provider_reset": _parse_quota_reset_seconds(error_text, now=now) is not None,
+    }
+    with _kb.write_txn(conn):
+        row = conn.execute(
+            "SELECT status FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        if row is None:
+            return False
+        if row["status"] in _kb.TERMINAL_TASK_STATUSES:
+            return False
+        # Stamp the deadline onto the latest rate-limited run's metadata: that
+        # is where the respawn guard looks for it (the run is already the
+        # card's authoritative record of "the last thing that happened was a
+        # quota wall").
+        run_row = conn.execute(
+            "SELECT id FROM task_runs WHERE task_id = ? AND outcome = 'rate_limited' "
+            "ORDER BY id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if run_row is not None:
+            run_id = int(run_row["id"])
+            meta_row = conn.execute(
+                "SELECT metadata FROM task_runs WHERE id = ?", (run_id,)
+            ).fetchone()
+            meta = _kb._json_dict(meta_row["metadata"]) if meta_row else {}
+            meta = dict(meta)
+            meta["quota_parked_until"] = until
+            meta["quota_park_seconds"] = park_seconds
+            conn.execute(
+                "UPDATE task_runs SET metadata = ? WHERE id = ?",
+                (json.dumps(meta), run_id),
+            )
+        else:
+            run_id = None
+        _kb._append_event(conn, task_id, "quota_parked", payload, run_id=run_id)
+    _kb._log.info(
+        "kanban: parked %s behind a quota wall for %ds (streak %d/%d, resumes at %s)",
+        task_id, park_seconds, streak, limit, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(until)),
+    )
+    return True
 
 
 def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None) -> list[str]:
@@ -1817,16 +2295,21 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     sweep = _reclaim_dead_workers(conn, board=board)
     # Outside the main txn: account each crash and maybe trip the breaker.
     auto_blocked = _account_crashes(conn, sweep.crash_details) if sweep.crash_details else []
-    # Same for rate-limited requeues: they do not charge ``consecutive_failures``,
-    # but they DO have a bounded retry budget of their own (see
-    # ``_account_rate_limits``) so a quota wall cannot re-dispatch a card forever.
+    # Same for rate-limited requeues: they do not charge ``consecutive_failures``
+    # and they are NOT given up. A card that exhausts its rate-limit budget is
+    # PARKED — it stays ``ready`` and resumes on its own when the provider's
+    # reset time arrives (see ``_park_rate_limited``). Parked cards are NOT
+    # blocked, so they must not land in ``auto_blocked``: that bucket means
+    # "the breaker tripped, the card is now waiting for a human".
+    parked: list[str] = []
     if sweep.rate_limited:
-        auto_blocked.extend(_account_rate_limits(conn, sweep.rate_limited))
+        parked = _account_rate_limits(conn, sweep.rate_limited)
     # Side-channel attributes keep the public ``list[str]`` return stable;
     # ``dispatch_once`` reads them to populate ``DispatchResult``. Rate-limited
     # requeues did NOT count a failure and are NOT crashes.
     detect_crashed_workers._last_auto_blocked = auto_blocked  # type: ignore[attr-defined]
     detect_crashed_workers._last_rate_limited = sweep.rate_limited  # type: ignore[attr-defined]
+    detect_crashed_workers._last_quota_parked = parked  # type: ignore[attr-defined]
     # Fired only now, after the reclaim txn AND breaker accounting have
     # committed, so subscribers always observe fully durable board state.
     if sweep.exited_hook_payloads and _kb._kanban_observer_consumed("on_kanban_worker_exited"):
@@ -2092,6 +2575,28 @@ def check_respawn_guard(
         return None
 
     now = int(time.time())
+
+    # 0. Quota PARK — the card was parked behind a provider quota wall and the
+    #    park has NOT yet elapsed. This is checked FIRST because the park
+    #    deadline is the most specific statement about this card: it was
+    #    computed from the provider's OWN stated reset time ("Limit resets at
+    #    00:00"), which is later than the generic rate-limit cooldown would
+    #    allow. A parked card is NOT failed and NOT given up — it resumes on
+    #    its own when the deadline passes (t_aa941a8e).
+    #
+    #    Without this check the park was decorative: the card sat in ``ready``
+    #    and the generic 5-minute rate-limit cooldown let it straight back into
+    #    the wall that had just parked it.
+    park_until = _quota_park_deadline(conn, task_id)
+    if park_until is not None:
+        if now < park_until:
+            return "quota_parked"
+        # The park elapsed: the card resumes on its own. The deadline is
+        # consumed here so the next tick is not re-parked by the same stale
+        # deadline (the card is now free to try again — and if the wall is
+        # still up, the streak grows and it is parked again with a FRESH
+        # deadline computed from the new error text).
+        _clear_quota_park_deadline(conn, task_id)
 
     # 1. Rate-limit cooldown — see docstring for why this precedes blocker_auth.
     #    LATEST run only: a newer crash/completion supersedes the rate-limit run.
@@ -2945,14 +3450,15 @@ def _run_reclaim_phase(
     # went back to ``ready`` and the respawn guard defers them until quota clears.
     result.auto_blocked.extend(getattr(detect_crashed_workers, "_last_auto_blocked", []))
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
+    result.quota_parked.extend(getattr(detect_crashed_workers, "_last_quota_parked", []))
     # The rate-limit retry budget is evaluated BOARD-WIDE, not only against
     # workers that died in this sweep. A card already sitting in ``ready``
-    # with a full consecutive rate-limit streak must still trip the breaker —
+    # with a full consecutive rate-limit streak must still be PARKED —
     # otherwise the budget only bounds the NEXT loop and a card that is
     # already over budget stays dispatchable forever.
     rate_limit_candidates = _rate_limit_candidates(conn)
     if rate_limit_candidates:
-        result.auto_blocked.extend(_account_rate_limits(conn, rate_limit_candidates))
+        result.quota_parked.extend(_account_rate_limits(conn, rate_limit_candidates))
     result.timed_out = enforce_max_runtime(conn)
     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
     # Auto-promote ``scheduled`` rows whose SCHEDULED_UNTIL marker has elapsed

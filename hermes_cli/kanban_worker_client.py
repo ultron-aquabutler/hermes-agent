@@ -228,12 +228,16 @@ async def _receipt(client, claim):
 def main():
     # The dead-worker sweep books this process's exit from the trailer in its log (it never
     # reaps us), so every exit path writes it — the same contract as a quiet one-shot worker.
-    from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
+    from hermes_cli.quiet_single_query import worker_exit_trailer
+    # Capture the run id BEFORE _submit() runs: _submit strips every HERMES_KANBAN_* identity
+    # var from the environment so the owner cannot inherit this worker's task identity, and the
+    # trailer must still name the run it belongs to.
+    run_id = (os.environ.get('HERMES_KANBAN_RUN_ID') or '').strip()
     rc = 1
     try:
         rc = _submit()
     finally:
-        print(f'\n{KANBAN_WORKER_EXIT_TRAILER}{int(rc)}', file=sys.stderr, flush=True)
+        print(f'\n{worker_exit_trailer(rc, run_id=run_id)}', file=sys.stderr, flush=True)
     return rc
 
 

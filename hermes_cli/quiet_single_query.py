@@ -17,7 +17,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable, MutableMapping
+from typing import Any, Callable, MutableMapping, Optional
 
 # Nested A→B→C is one extra turn; this caps a runaway message_agent chain.
 _MAX_QUIET_NOTIFY_ROUNDS = 8
@@ -29,6 +29,32 @@ _MAX_QUIET_NOTIFY_ROUNDS = 8
 # (and a 75 as the same rate-limit requeue) whichever process notices the death.
 KANBAN_WORKER_EXIT_TRAILER = "[kanban-worker-exit] rc="
 
+# The trailer also carries the RUN ID it belongs to: ``[kanban-worker-exit] rc=<code> run=<id>``.
+#
+# WHY: the per-task worker log is append-mode and SHARED by every run of the same card, so
+# "the last trailer in the log" is NOT necessarily the trailer of the run being classified. A run
+# that died SILENTLY (killed, OOM, no exit epilogue) leaves no trailer of its own, and the sweep
+# would then read the PREVIOUS run's trailer and book a confident, wrong verdict -- a clean rc=0
+# "protocol violation" for a run that never even produced output. The false-success path then
+# flatters the dispatcher's ``crashed=N`` counter.
+#
+# Measured on the homelab board (t_d0a68830, 2026-11-03/29): runs 41225/41248/41253 and
+# 41322/41338/41360/43754 were each booked with a trailer written by an EARLIER run of the same
+# card. Stamping the run id makes the witness self-identifying, so a mismatch is a mismatch.
+KANBAN_WORKER_EXIT_TRAILER_RUN = " run="
+
+
+def worker_exit_trailer(code: int, run_id: Optional[str] = None) -> str:
+    """The exit trailer line, stamped with the run id when the worker knows it.
+
+    ``run_id`` falls back to ``HERMES_KANBAN_RUN_ID`` (the dispatcher exports it at spawn time
+    from ``tasks.current_run_id``). A worker with no run id in its environment still writes a
+    trailer -- an unstamped one -- so a legacy reader keeps working.
+    """
+    resolved = (run_id or os.environ.get("HERMES_KANBAN_RUN_ID") or "").strip()
+    suffix = f"{KANBAN_WORKER_EXIT_TRAILER_RUN}{resolved}" if resolved else ""
+    return f"{KANBAN_WORKER_EXIT_TRAILER}{int(code)}{suffix}"
+
 
 def exit_single_query(code: int) -> None:
     """``sys.exit(code)`` for a one-shot turn; a Kanban worker first writes the exit trailer to its log."""
@@ -36,7 +62,7 @@ def exit_single_query(code: int) -> None:
         with contextlib.suppress(Exception):
             # stderr: stdout may be the ``--stream-json`` record stream, and the worker log
             # captures both streams.
-            print(f"\n{KANBAN_WORKER_EXIT_TRAILER}{int(code)}", file=sys.stderr, flush=True)
+            print(f"\n{worker_exit_trailer(code)}", file=sys.stderr, flush=True)
     sys.exit(code)
 
 

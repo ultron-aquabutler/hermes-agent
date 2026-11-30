@@ -84,13 +84,27 @@ def _pin_first():
     from hermes_cli import kanban_db
     return kanban_db.pin_first_board_resolution()
 
-# "status" covers dashboard drag-drop and `_set_status_direct()`.
+# "status" covers dashboard drag-drop and ``_set_status_direct()``.
 # ``review_requested`` wakes the origin like a block but is not one;
 # the task is not archived so later review cycles keep notifying.
 TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "status", "archived", "unblocked", "block_loop_detected", "review_requested", "changes_requested")
 # Kinds that hand a decision back to the origin, which must take a turn.
 # status/archived/unblocked are bookkeeping.
-_WAKE_KINDS = ("completed", "gave_up", "crashed", "timed_out", "blocked", "review_requested", "changes_requested", "block_loop_detected")
+#
+# FAILURE KINDS ARE DELIBERATELY NOT HERE. Waking an agent to report "card X
+# died" puts a MODEL CALL in the failure path — and the model call fails for
+# exactly the reason the card died (a provider quota wall kills the card AND
+# the wake's own completion). The 2026-11-29 quota wall showed the retry path
+# then delivering a SECOND copy of the same notice to the same chat. A
+# failure notice is a PUSH MESSAGE, formatted locally; it never needs an
+# agent turn. The card's own retry path (the dispatcher re-queueing it) is
+# what resumes the work.
+#
+# A failure on a card that is STILL LIVE is the exception: the dispatcher
+# re-queued it, so the assignee has work to pick back up and must be told.
+# That case is handled by the failure-wake path below, NOT by widening this
+# tuple — widening it would put every failure back on the model-call path.
+_WAKE_KINDS = ("completed", "blocked", "review_requested", "changes_requested", "block_loop_detected")
 
 # Failure kinds: the dispatcher gives up / the worker dies / the run times out.
 # These are the only kinds a stale card can still emit AFTER it reached a
@@ -389,7 +403,14 @@ class _Collector:
         return {"sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events, "task": task, "board": slug}
 
     def collect_board(self, slug: str) -> None:
-        """Claim events on one board, appending delivery dicts to ``deliveries``."""
+        """Claim events on one board, appending delivery dicts to ``deliveries``.
+
+        The claim is per SUBSCRIPTION and is unchanged: every card's events
+        are still claimed, still advanced, and still rewound on a send
+        failure. Burst control happens AFTER collection, in the delivery
+        path — the collector stays a faithful "what is new" reader and the
+        notifier decides how much of it becomes messages.
+        """
         if not self._board_has_subs(slug):
             return
         try:
@@ -590,6 +611,9 @@ class _KanbanNotification:
         self.adapter: Any = None
         self.is_push_adapter = True
         self.wake_kinds: set = set()
+        # ids of FAILURE events in the current batch whose card is still LIVE
+        # (so they are allowed onto the wake path). See ``_live_failure_events``.
+        self.live_failure_ids: set = set()
 
     # -- cursor / subscription ops (blocking, run in a fresh-context thread) --
 
@@ -640,7 +664,14 @@ class _KanbanNotification:
     def build_wake_text(self) -> None:
         """Set ``wake_kinds`` / ``session_key`` / ``synth`` for the wake paths."""
         task, sub = self.task, self.sub
-        self.wake_kinds = {ev.kind for ev in self.d["events"] if ev.kind in _WAKE_KINDS} if self.wake_agent else set()
+        # A FAILURE event only joins the wake kinds when it is a LIVE
+        # failure — see ``_live_failure_events``. ``self.live_failure_ids``
+        # holds the ids of those events for the current batch.
+        live_failure_ids = getattr(self, "live_failure_ids", None) or set()
+        self.wake_kinds = {
+            ev.kind for ev in self.d["events"]
+            if ev.kind in _WAKE_KINDS or (id(ev) in live_failure_ids and ev.kind in FAILURE_KINDS)
+        } if self.wake_agent else set()
         self.wake_diagnostic = all(diagnostic_event(ev) for ev in self.d["events"] if ev.kind in self.wake_kinds)
         if not self.wake_kinds:
             return
@@ -653,6 +684,11 @@ class _KanbanNotification:
             self.session_key = sub["chat_id"] or getattr(task, "session_id", None) or ""
         # i18n keys: gateway.kanban.wake.<kind> for each _WAKE_KINDS entry.
         _parts = [t(f"gateway.kanban.wake.{k}") for k in _WAKE_KINDS if k in self.wake_kinds]
+        # Live failures have no dedicated wake kind; they report the card's
+        # ordinary status wording so the woken agent sees a normal card
+        # update rather than an empty message.
+        if not _parts and self.wake_kinds:
+            _parts = [t("gateway.kanban.wake.status_default")]
         _status = t("gateway.kanban.wake.status_joiner").join(_parts) or t("gateway.kanban.wake.status_default")
         synth = t(
             "gateway.kanban.wake.message",
@@ -670,6 +706,66 @@ class _KanbanNotification:
     def _log_woke(self) -> None:
         logger.info("kanban notifier: woke agent for %s on %s/%s profile=%s events=%s",
                     self.task_id, self.platform_str, self.sub["chat_id"], self.sub_profile or "default", self.wake_kinds)
+
+    async def _live_failure_events(self, events: list) -> set:
+        """ids of FAILURE events whose card is still LIVE (not terminal).
+
+        A failure on a card the dispatcher re-queued is live news: the card
+        is going to be retried, so the assignee has to know or it sits idle.
+        The SAME probe that decides staleness decides this — it fails OPEN,
+        so an unreadable status row is treated as live and the failure is
+        delivered rather than silently swallowed.
+        """
+        failures = [ev for ev in (events or []) if getattr(ev, "kind", "") in FAILURE_KINDS]
+        if not failures:
+            return set()
+        card_id = str(self.task_id or "")
+        if not card_id:
+            return set()
+        try:
+            stale = await self._stale_failure_for_card(card_id)
+        except Exception as exc:
+            logger.debug(
+                "kanban notifier: live-status probe failed for %s (board %s); failing OPEN and waking: %s",
+                card_id, self.board_slug, exc,
+            )
+            stale = False
+        if stale:
+            return set()
+        return {id(ev) for ev in failures}
+
+    async def _stale_failure_for_card(self, card_id: str) -> bool:
+        """True when a failure event for ``card_id`` landed after the card closed.
+
+        This is the per-card form of the staleness gate, used by the notice
+        path (where one notice spans many cards). A live-status read FAILURE
+        fails OPEN (returns False → deliver): an unreadable row is not
+        evidence that the card is terminal.
+        """
+        try:
+            status, has_completed_at = await _to_thread_process_service(
+                _read_live_task_row, self.board_slug, card_id,
+            )
+        except Exception as exc:
+            logger.debug(
+                "kanban notifier: live-status read failed for %s (board %s); failing OPEN and delivering: %s",
+                card_id, self.board_slug, exc, exc_info=True,
+            )
+            return False
+        if status is None:
+            # Unreadable / missing row: not evidence of terminality.
+            logger.debug(
+                "kanban notifier: live status for %s (board %s) is unreadable; failing OPEN and delivering",
+                card_id, self.board_slug,
+            )
+            return False
+        if status not in TERMINAL_NOTIFY_STATUSES and not has_completed_at:
+            return False
+        logger.info(
+            "kanban notifier: suppressing stale failure notification for %s on board %s; live status is %r",
+            card_id, self.board_slug, status,
+        )
+        return True
 
     async def stale_failure_terminal(self) -> bool:
         """True when this batch is a stale failure on a card that is already terminal.
@@ -824,9 +920,116 @@ class _KanbanNotification:
                 logger.debug("kanban notifier: artifact delivery for %s failed: %s", self.task_id, art_exc)
         return True
 
+    async def _send_notice(self, notice: Any) -> bool:
+        """Send one shaped notice (an aggregate, an incident, or a single card).
+
+        Mirrors ``_send_event``'s delivery mechanics (adapter send, the
+        ``present_notification`` policy hook, the ``SendResult(success=False)``
+        → failure contract) but sends the notice's TEXT and attaches no wake
+        state.
+
+        Returns False when the adapter has no push channel and the wake path
+        is the only delivery (a notice is a notification, not a hand-off, so
+        there is nothing to wake about).
+        """
+        from gateway.warning_notifications import present_notification
+        sub, adapter = self.sub, self.adapter
+        delivery_metadata = sub.get("delivery_metadata")
+        metadata: dict[str, Any] = dict(delivery_metadata) if isinstance(delivery_metadata, dict) else {}
+        if sub.get("thread_id") and not metadata.get("thread_id"):
+            metadata["thread_id"] = sub["thread_id"]
+        text = getattr(notice, "text", "") or ""
+        _send_res = None
+
+        async def send_notice():
+            nonlocal _send_res
+            _send_res = await adapter.send(sub["chat_id"], text, metadata=metadata)
+
+        if not self.send_passive:
+            return False
+        if not self.is_push_adapter:
+            logger.debug(
+                "kanban notifier: adapter %s has no push channel; skipping notice for %s",
+                self.platform_str, self.task_id,
+            )
+            return False
+        # A notice is not a diagnostic event, so it is presented as a regular
+        # notification (the policy hook decides whether the platform shows it).
+        if not await present_notification(send_notice, platform=self.platform_str, diagnostic=False):
+            return False
+        if getattr(_send_res, "success", True) is False:
+            raise RuntimeError(
+                f"adapter send() reported failure: {getattr(_send_res, 'error', None) or 'unknown error'}"
+            )
+        logger.debug("kanban notifier: delivered notice (%d card(s)) for %s to %s/%s on board %s",
+                     getattr(notice, "count", 0), self.task_id, self.platform_str, sub["chat_id"], self.board_slug)
+        return True
+
+    async def record_covered_pings(self, notices: list[Any], only_ids: Optional[set[int]] = None) -> None:
+        """Record the ping checkpoint for events delivered inside a notice.
+
+        ``only_ids`` restricts the recording to the events whose ids are in
+        the set — used when a delivery's events were only PARTLY covered by
+        somebody else's notice.
+
+        Each event is recorded against its OWN subscription, so the per-card
+        ``last_ping_event_id`` stays consistent with what the recipient
+        actually received.
+        """
+        for notice in notices or []:
+            for member in (getattr(notice, "members", None) or []):
+                delivery, ev = member[0], member[1]
+                if only_ids is not None and id(ev) not in only_ids:
+                    continue
+                event_id = getattr(ev, "id", None)
+                if not event_id:
+                    continue
+                member_sub = (delivery.get("sub") or {}) if isinstance(delivery, dict) else {}
+                if not member_sub:
+                    continue
+                try:
+                    await _to_thread_process_service(partial(
+                        self.runner._kanban_sub_op, self.board_slug, "record_notify_ping", member_sub,
+                        event_id=event_id,
+                    ))
+                except Exception as exc:
+                    logger.debug("kanban notifier: could not record covered ping for %s: %s",
+                                 member_sub.get("task_id") or self.task_id, exc)
+
+    async def _record_notice_pings(self, notice: Any) -> None:
+        """Record the ping checkpoint for every event a notice covered.
+
+        Each member records against ITS OWN subscription, so the per-card
+        ``last_ping_event_id`` bookkeeping stays consistent with what the
+        recipient actually received. A notice that covered card A and card B
+        advances both cursors — the events are delivered, so they must not
+        be re-claimed.
+        """
+        for member in (getattr(notice, "members", None) or []):
+            delivery, ev = member[0], member[1]
+            event_id = getattr(ev, "id", None)
+            if not event_id:
+                continue
+            member_sub = (delivery.get("sub") or {}) if isinstance(delivery, dict) else {}
+            try:
+                await _to_thread_process_service(partial(
+                    self.runner._kanban_sub_op, self.board_slug, "record_notify_ping", member_sub,
+                    event_id=event_id,
+                ))
+            except Exception as exc:
+                logger.debug("kanban notifier: could not record batched ping for %s: %s",
+                             member_sub.get("task_id") or self.task_id, exc)
+
     async def _send_pings(self) -> bool:
-        """Send every text ping; False when a send failed (claim already rewound/dropped)."""
+        """Send every text ping; False when a send failed (claim already rewound/dropped).
+
+        FAILURE events are NOT sent here: they travel through the notice
+        path (aggregate / incident / capped), because one card's failure is
+        rarely one card's worth of news. See ``deliver_notices``.
+        """
         for ev in self.d["events"]:
+            if getattr(ev, "kind", "") in FAILURE_KINDS:
+                continue
             msg = self.format_event(ev)
             if msg is None:
                 continue
@@ -861,12 +1064,18 @@ class _KanbanNotification:
                 return False
         return True
 
-    async def deliver(self) -> None:
+    async def _resolve_adapter(self) -> bool:
+        """Resolve the delivery adapter for this subscription.
+
+        Returns False when the platform is unknown or the adapter has
+        disconnected — in both cases the claim must be advanced (unknown
+        platform) or rewound (disconnected adapter) rather than delivered.
+        """
         try:
             self.plat = self.platform_cls(self.platform_str)
         except ValueError:
             await self.advance()
-            return
+            return False
         # Recheck the exact route after claiming: config/adapters can change between ticks. The
         # recheck reads the served profile's session store for a stateless destination, so it runs
         # off the event loop (the claim path already collects in a worker thread).
@@ -876,10 +1085,57 @@ class _KanbanNotification:
             logger.debug("kanban notifier: adapter %s disconnected before delivery for %s; rewinding claim",
                          self.platform_str, self.task_id)
             await self.rewind()
-            return
+            return False
         self.adapter = adapter
         from gateway.wake import adapter_supports_push
         self.is_push_adapter = adapter_supports_push(adapter)
+        return True
+
+    async def deliver_notices(self, notices: list[Any]) -> bool:
+        """Send the notices that cover THIS subscription's failure events.
+
+        Returns False when a send failed (the claim is rewound / the sub is
+        dropped by the caller's failure handler).
+
+        This path is deliberately MODEL-FREE. A failure notice is formatted
+        locally from the event payload — card id, title, machine-readable
+        reason — so it is delivered even when the provider that killed the
+        card is also unable to answer the notifier's own LLM call.
+        """
+        if not notices:
+            return True
+        if not await self._resolve_adapter():
+            return False
+        # The notices were shaped across the whole tick, so a notice may
+        # cover several cards. It is sent ONCE, on the anchor subscription
+        # (the first member's subscription), and every covered member's ping
+        # checkpoint is recorded afterwards.
+        for notice in notices:
+            try:
+                sent = await self._send_notice(notice)
+            except Exception as exc:
+                await self.delivery_failed(
+                    "kanban notifier: notice send failed for %s on %s (attempt %d/%d): %s",
+                    (self.task_id, self.platform_str),
+                    "kanban notifier: dropping subscription %s on %s after %d consecutive send failures",
+                    exc, False,
+                )
+                return False
+            if sent:
+                await self._record_notice_pings(notice)
+                self.clear_failures()
+        return True
+
+    async def deliver(self) -> None:
+        """Deliver this subscription's share of a tick's notices.
+
+        The shaping into notices happens in the WATCHER, across every
+        subscription claimed in the tick — that is what lets N cards
+        collapse into one message. This method sends whatever notices name
+        this subscription and then settles the cursor.
+        """
+        if not await self._resolve_adapter():
+            return
 
         # Staleness gate: a failure event that landed AFTER the card reached a
         # terminal status must not ping or wake anyone — the assignee has
@@ -898,9 +1154,28 @@ class _KanbanNotification:
             original_events = self.d["events"]
             from gateway.warning_notifications import warning_notifications_enabled
             split = not warning_notifications_enabled(self.platform_str)
-            wake_groups = ([original_events] if not split else [
-                [ev for ev in original_events if diagnostic_event(ev)],
-                [ev for ev in original_events if not diagnostic_event(ev)],
+            # FAILURE events never reach the wake path. A failure notice is a
+            # push message (see the notice path); waking an agent to report
+            # "card X died" would put a MODEL CALL in the failure path — the
+            # call fails for exactly the reason the card died (a provider
+            # quota wall kills the card AND the wake's own completion), and
+            # the retry then delivers a SECOND copy of the same notice.
+            #
+            # EXCEPTION: a failure on a card that is STILL LIVE. The
+            # dispatcher re-queued it, so there IS work to pick back up and
+            # the assignee must be told or the card sits idle. The staleness
+            # gate already reads the live status, so the same probe decides
+            # both questions: a STALE failure stays off the wake path, a LIVE
+            # failure comes back onto it.
+            live_failure = await self._live_failure_events(original_events)
+            self.live_failure_ids = set(live_failure)
+            wake_events = [
+                ev for ev in original_events
+                if ev.kind not in FAILURE_KINDS or id(ev) in live_failure
+            ]
+            wake_groups = ([wake_events] if not split else [
+                [ev for ev in wake_events if diagnostic_event(ev)],
+                [ev for ev in wake_events if not diagnostic_event(ev)],
             ])
             wake_payloads = []
             for events in wake_groups:

@@ -17,7 +17,11 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
-from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER, exit_single_query
+from hermes_cli.quiet_single_query import (
+    KANBAN_WORKER_EXIT_TRAILER,
+    exit_single_query,
+    worker_exit_trailer,
+)
 
 
 @pytest.fixture
@@ -33,8 +37,13 @@ def kanban_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return home
 
 
-def _dead_worker_with_log(conn, tid: str, pid: int, rc: int) -> None:
-    """Claim ``tid`` for a worker that already exited ``rc`` and wrote its log — never reaped here."""
+def _dead_worker_with_log(conn, tid: str, pid: int, rc: int, *, stamped: bool = True) -> None:
+    """Claim ``tid`` for a worker that already exited ``rc`` and wrote its log — never reaped here.
+
+    The trailer carries the run id, as a worker on the fixed code writes it. The per-task
+    log is shared by every run of the card, so an UNSTAMPED trailer on a re-run cannot be
+    attributed to that run -- ``stamped=False`` reproduces a pre-fix worker.
+    """
     host = kb._claimer_id().split(":", 1)[0]
     kb.claim_task(conn, tid, claimer=f"{host}:w{pid}")
     conn.execute(
@@ -44,8 +53,12 @@ def _dead_worker_with_log(conn, tid: str, pid: int, rc: int) -> None:
     conn.commit()
     log = kb.worker_log_path(tid)
     log.parent.mkdir(parents=True, exist_ok=True)
+    trailer = (
+        worker_exit_trailer(rc, run_id=str(kb._current_run_id(conn, tid)))
+        if stamped else f"{KANBAN_WORKER_EXIT_TRAILER}{rc}"
+    )
     with open(log, "a", encoding="utf-8") as f:
-        f.write(f"the model said something\n\nResume this session with:\n  hermes --resume x\n\n{KANBAN_WORKER_EXIT_TRAILER}{rc}\n")
+        f.write(f"the model said something\n\nResume this session with:\n  hermes --resume x\n\n{trailer}\n")
 
 
 @pytest.mark.parametrize(
@@ -81,6 +94,53 @@ def test_fresh_process_sweep_books_the_logged_exit_code(kanban_home, rc, event, 
             assert KANBAN_WORKER_EXIT_TRAILER not in (run["error"] or "")
         else:
             assert run["outcome"] == "rate_limited"
+
+
+def test_a_legacy_unstamped_trailer_is_read_on_the_first_run(kanban_home):
+    """A worker on the PRE-FIX code writes no run id in its trailer.
+
+    On the card's FIRST run the unstamped trailer is the only witness there is, so it
+    is read -- refusing it would lose a real exit code for no gain.
+    """
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="t", assignee="a")
+        _dead_worker_with_log(conn, tid, 70003, 0, stamped=False)
+
+        kbd.detect_crashed_workers(conn)
+
+        run = conn.execute(
+            "SELECT outcome, metadata FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
+            (tid,),
+        ).fetchone()
+        assert kb._json_dict(run["metadata"]).get("exit_code") == 0
+        assert kb._json_dict(run["metadata"]).get("protocol_violation") is True
+
+
+def test_a_legacy_unstamped_trailer_is_refused_on_a_rerun(kanban_home):
+    """On a RE-RUN an unstamped trailer belongs to an EARLIER run and must not be read.
+
+    The per-task log is shared by every run of the card, so on the second run the
+    unstamped trailer in it cannot be attributed to this run. Booking it would report
+    the previous run's ``rc=0`` as this run's outcome -- the false-success path. The
+    honest answer for a run that left no evidence of its own is a plain crash.
+    """
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="t", assignee="a")
+        _dead_worker_with_log(conn, tid, 70004, 0, stamped=False)
+        kbd.detect_crashed_workers(conn)
+
+        # The card is re-run: the second worker writes its own (still unstamped) trailer.
+        _dead_worker_with_log(conn, tid, 70005, 0, stamped=False)
+        kbd.detect_crashed_workers(conn)
+
+        run = conn.execute(
+            "SELECT outcome, metadata FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
+            (tid,),
+        ).fetchone()
+        metadata = kb._json_dict(run["metadata"])
+        assert metadata.get("exit_code") is None
+        assert metadata.get("protocol_violation") is not True
+        assert run["outcome"] == "crashed"
 
 
 def test_violation_budget_trip_holds_until_operator_unblock(kanban_home):

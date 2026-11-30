@@ -24,7 +24,15 @@ from gateway.kanban_watchers_common import (
     _to_thread_process_service,
     logger,
 )
-from gateway.kanban_watchers_notifier import _KanbanNotification, _notifier_collect
+from gateway.kanban_watchers_notifier import (
+    FAILURE_KINDS,
+    _KanbanNotification,
+    _notifier_collect,
+)
+from gateway.kanban_notify_burst_ctrl import (
+    DEFAULT_MAX_NOTICES_PER_CHAT,
+    BurstController,
+)
 from gateway.kanban_watchers_dispatcher import (
     _KanbanDispatcher,
     _log_spawn_results,
@@ -35,6 +43,47 @@ _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 _VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"}
 _GC_INTERVAL_SECONDS = 3600.0
 _HEALTH_WINDOW = 6
+
+# How many delivered notice fingerprints to remember per gateway. A notice
+# fingerprint is content-derived, so remembering it is what makes a retried
+# tick idempotent: the retry re-derives the same notice, sees the
+# fingerprint, and skips it. The window is bounded so a long-lived gateway
+# does not grow without limit; 2048 notices is far more than any interval
+# produces.
+_BURST_FINGERPRINT_MEMORY = 2048
+
+
+def _burst_max_notices_per_chat() -> int:
+    """The per-chat ceiling on notices per interval.
+
+    Overridable via ``kanban.notify_max_notices_per_chat`` in the config, or
+    the ``HERMES_KANBAN_NOTIFY_MAX_PER_CHAT`` environment variable.
+    """
+    raw = os.environ.get("HERMES_KANBAN_NOTIFY_MAX_PER_CHAT")
+    if raw is None:
+        try:
+            from hermes_cli.config import load_config as _load_config
+
+            cfg = _load_config()
+            kanban_cfg = cfg.get("kanban", {}) if isinstance(cfg, dict) else {}
+            raw = kanban_cfg.get("notify_max_notices_per_chat")
+        except Exception:
+            raw = None
+    if raw is None:
+        return DEFAULT_MAX_NOTICES_PER_CHAT
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_NOTICES_PER_CHAT
+
+
+def _burst_seen_fingerprints(runner: Any) -> set[str]:
+    """The gateway's persistent set of already-delivered notice fingerprints."""
+    seen = getattr(runner, "_kanban_notice_fingerprints", None)
+    if not isinstance(seen, set):
+        seen = set()
+        runner._kanban_notice_fingerprints = seen
+    return seen
 
 
 class GatewayKanbanWatchersMixin:
@@ -100,6 +149,16 @@ class GatewayKanbanWatchersMixin:
         # board, at startup (0 → first tick) and at most hourly.
         _gc_next_at = 0.0
 
+        # Burst control state. The controller aggregates a tick's card events
+        # into a bounded number of notices, so one provider incident or one
+        # fifty-card sweep produces ONE message per chat, not fifty.
+        # ``seen_fingerprints`` survives across ticks so a retried tick
+        # cannot deliver the same notice twice.
+        _burst = BurstController(
+            max_per_chat=_burst_max_notices_per_chat(),
+            seen_fingerprints=_burst_seen_fingerprints(self),
+        )
+
         while self._running:
             try:
                 _gc_due = time.monotonic() >= _gc_next_at
@@ -112,13 +171,155 @@ class GatewayKanbanWatchersMixin:
                     _notifier_collect, self, _kb,
                     notifier_profile=notifier_profile, gc_due=_gc_due, gc_retention_days=_retention,
                 )
-                for d in deliveries:
-                    await _KanbanNotification(
-                        self, d, platform_cls=_Platform, sub_fail_counts=sub_fail_counts,
-                    ).deliver()
+                if deliveries:
+                    await self._deliver_tick(_Platform, deliveries, sub_fail_counts, _burst)
             except Exception as exc:
                 logger.warning("kanban notifier tick failed: %s", exc)
             await self._sleep_between_ticks(interval)
+
+    async def _deliver_tick(self, platform_cls, deliveries, sub_fail_counts, burst) -> None:
+        """Shape one tick's events into notices and deliver them.
+
+        The shaping happens HERE, across every subscription claimed in the
+        tick, because aggregation is only possible when all the cards are
+        visible at once. Each notice is then delivered on its anchor
+        subscription; the other cards it covers have their ping checkpoints
+        advanced so nothing is re-claimed.
+        """
+        notices = burst.build(deliveries)
+        notices = await self._drop_stale_failures(notices, deliveries, burst, platform_cls, sub_fail_counts)
+        notices = burst.apply_cap(notices)
+        notices = burst.dedupe(notices)
+        if not notices:
+            # There is no failure notice to send. That does NOT mean there is
+            # nothing to deliver: the tick may hold only NON-failure events
+            # (``blocked``, ``completed``, ``review_requested``, ...), and those
+            # are per-card decisions with per-card content — they keep the
+            # ordinary per-subscription delivery path. The notice path only
+            # ever carries FAILURE events, so an empty notice list says
+            # nothing about the non-failure events in this tick.
+            #
+            # Advancing the cursors without delivering would silently DROP
+            # them: the checkpoint moves past the event and it is never
+            # re-claimed, so the operator never hears about the card at all.
+            for d in deliveries:
+                await _KanbanNotification(
+                    self, d, platform_cls=platform_cls, sub_fail_counts=sub_fail_counts,
+                ).deliver()
+            return
+
+        # Map each notice to the subscriptions it covers. A notice is sent
+        # ONCE, on the anchor (its first member's subscription); the other
+        # members only need their checkpoints advanced.
+        by_sub: dict[int, list] = {}
+        for notice in notices:
+            anchor_delivery, _anchor_ev = notice.members[0]
+            anchor_id = id(anchor_delivery)
+            by_sub.setdefault(anchor_id, []).append(notice)
+
+        # For each delivery, the events already delivered inside somebody's
+        # notice. A delivery whose events are ALL covered needs no message of
+        # its own — only its checkpoint advanced.
+        covered_events: dict[int, set[int]] = {}
+        covered_notices: dict[int, list] = {}
+        for notice in notices:
+            for delivery, ev in notice.members:
+                key = id(delivery)
+                covered_events.setdefault(key, set()).add(id(ev))
+                covered_notices.setdefault(key, []).append(notice)
+
+        for d in deliveries:
+            notif = _KanbanNotification(
+                self, d, platform_cls=platform_cls, sub_fail_counts=sub_fail_counts,
+            )
+            my_notices = by_sub.get(id(d), [])
+            if my_notices:
+                # This subscription is the anchor for at least one notice:
+                # send them, then deliver the rest of the tick for it.
+                ok = await notif.deliver_notices(my_notices)
+                if not ok:
+                    continue
+                burst.mark_delivered(my_notices)
+                burst.trim_fingerprints(_BURST_FINGERPRINT_MEMORY)
+                await notif.deliver()
+                continue
+
+            # This subscription is covered by somebody else's notice: some or
+            # all of its failure events were delivered in that message. Record
+            # the checkpoints for those events, then handle whatever is left.
+            covered = covered_events.get(id(d))
+            if covered:
+                await notif.record_covered_pings(covered_notices.get(id(d), []), only_ids=covered)
+            remaining = [ev for ev in (d.get("events") or []) if id(ev) not in (covered or set())]
+            if not remaining:
+                # Everything this subscription claimed was already delivered
+                # in another card's notice. Advance the cursor; send nothing.
+                await notif.advance()
+                continue
+            await notif.deliver()
+
+    async def _drop_stale_failures(self, notices, deliveries, burst, platform_cls, sub_fail_counts) -> list:
+        """Remove cards whose failure event landed after the card closed.
+
+        A worker that was still running when its card closed can emit a
+        ``timed_out`` / ``crashed`` / ``gave_up`` event AFTER the card
+        reached ``done``. Reporting it costs the recipient a turn to discover
+        there is nothing to do — and in the aggregate case it would put a
+        dead card in the list of live casualties.
+
+        The gate is PER CARD here (the notice path spans many cards), and it
+        FAILS OPEN: an unreadable status row is not evidence of terminality,
+        so the notice is delivered.
+
+        A card dropped this way is still SETTLED — its event's cursor is
+        advanced, so it is not re-claimed on every tick. That happens in the
+        delivery loop below, where a delivery with no remaining events is
+        advanced rather than delivered.
+        """
+        if not notices:
+            return notices
+        # One status read per distinct card, not per notice member.
+        card_ids = sorted({
+            str((m[0].get("sub") or {}).get("task_id") or "")
+            for n in notices for m in n.members
+        })
+        card_ids = [c for c in card_ids if c]
+        if not card_ids:
+            return notices
+        stale: set[str] = set()
+        probe = _KanbanNotification(
+            self, deliveries[0] if deliveries else {}, platform_cls=platform_cls,
+            sub_fail_counts=sub_fail_counts,
+        )
+        for card_id in card_ids:
+            try:
+                if await probe._stale_failure_for_card(card_id):
+                    stale.add(card_id)
+            except Exception as exc:
+                logger.debug(
+                    "kanban notifier: staleness probe failed for %s on board %s; failing OPEN: %s",
+                    card_id, getattr(probe, "board_slug", "?"), exc,
+                )
+        if not stale:
+            return notices
+        out = []
+        for notice in notices:
+            keep = {
+                id(m[1]) for m in notice.members
+                if str((m[0].get("sub") or {}).get("task_id") or "") not in stale
+            }
+            if len(keep) == len(notice.members):
+                out.append(notice)
+                continue
+            if not keep:
+                # Every card in this notice is stale: drop the notice entirely.
+                continue
+            notice.keep_members(keep)
+            out.append(notice)
+        # Re-render so the counts and the listed cards match the survivors.
+        for notice in out:
+            burst.rebuild(notice)
+        return out
 
     def _kanban_sub_op(self, board: Optional[str], op: str, sub: dict, **extra: Any) -> None:
         """Sync helper (runs in to_thread): call ``kanban_db_notify.<op>`` for one subscription on its board."""
