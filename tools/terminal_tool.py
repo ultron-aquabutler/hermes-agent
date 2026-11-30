@@ -950,9 +950,10 @@ def _command_requires_pipe_stdin(command: str) -> bool:
 
 
 from tools.terminal_tool_guards import (
-    _foreground_background_guidance, _safe_command_preview, _validate_workdir,
+    _blocked_json, _foreground_background_guidance, _safe_command_preview, _validate_workdir,
     gateway_lifecycle_block, locked_skill_block, self_repo_block, trailing_amp_background_command,
 )
+from tools.git_history_scan_guard import git_history_scan_block
 from tools.terminal_tool_background import _YIELDED_NOTE, spawn_background_process, yield_to_background_handler
 from tools.terminal_tool_result import finalize_foreground_result
 
@@ -1438,6 +1439,14 @@ def _pre_exec_block(
                    or locked_skill_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key))
         if blocked:
             raise _Rejected(blocked)
+        # Unbounded git history scans in a partial clone: git would lazily fetch
+        # every missing blob from the promisor remote, one network fetch per
+        # blob. The tree outlives the tool call and is charged against the
+        # gateway's memory budget (t_6d2ffed7). Refuse with the bounded
+        # alternative spelled out.
+        blocked = git_history_scan_block(command=command, cwd=cwd, workdir=workdir)
+        if blocked:
+            raise _Rejected(_blocked_json(blocked, "blocked"))
 
 
 _PTY_DISABLED_REASON = (

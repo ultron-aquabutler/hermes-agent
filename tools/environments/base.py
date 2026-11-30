@@ -585,6 +585,16 @@ class BaseEnvironment(ABC):
                     # The flag tells Hermes' own deadline apart from a command's own ``exit 124``.
                     return {**self._finalize_wait_result(output, rendered, 124), "hermes_timed_out": True}
                 touch_activity_if_due(_activity_state, "terminal command running")
+                # Heartbeat the foreground reaper: this wait loop is the proof that
+                # the caller is still waiting. If the loop stops running (the
+                # turn was abandoned, the waiter thread died), the heartbeat goes
+                # stale and the reaper tears the tree down instead of leaving it
+                # alive in the gateway's cgroup. See tools/foreground_reaper.py.
+                try:
+                    from tools.foreground_reaper import heartbeat_foreground_spawn
+                    heartbeat_foreground_spawn(proc)
+                except Exception:
+                    logger.debug("foreground reaper heartbeat failed", exc_info=True)
                 trace.heartbeat()
                 time.sleep(_poll_sleep)
                 if _poll_sleep < 0.2:
@@ -740,6 +750,17 @@ class BaseEnvironment(ABC):
             proc_holder.append(spawned)
             if fenced:  # the hard-exit kill may have stopped waiting for us before we registered
                 self._force_kill_process(spawned)
+            # Register with the foreground reaper: an abandoned call (a cancelled
+            # turn, a dead waiter thread) must not leave this tree alive in the
+            # gateway's cgroup. The waiter's heartbeat keeps it registered while
+            # the call is genuinely in flight. See tools/foreground_reaper.py.
+            try:
+                from tools.foreground_reaper import (
+                    forget_foreground_spawn, register_foreground_spawn,
+                )
+                register_foreground_spawn(self, spawned, command=str(exec_command))
+            except Exception:
+                logger.debug("foreground reaper registration failed", exc_info=True)
             output = _new_output_collector(spawned, bounded_capture)
             output_holder.append(output)
             try:
@@ -750,6 +771,11 @@ class BaseEnvironment(ABC):
             finally:
                 with _live_foreground_cond:
                     _live_foreground.pop(id(spawned), None)
+                try:
+                    from tools.foreground_reaper import forget_foreground_spawn
+                    forget_foreground_spawn(spawned)
+                except Exception:
+                    logger.debug("foreground reaper forget failed", exc_info=True)
 
         def _on_timeout() -> None:
             if proc_holder:

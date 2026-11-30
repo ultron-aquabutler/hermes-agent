@@ -812,6 +812,15 @@ def _make_run_env(env: dict) -> dict:
     if published:
         run_env.update(published)
         run_env.pop("WAYLAND_DISPLAY", None)  # X11 desktop; a leaked Wayland socket flips GTK/Chromium backends
+    # Stop git from lazily fetching a missing blob from a promisor remote. On a
+    # partial clone an unbounded history scan would otherwise spawn one network
+    # fetch per missing blob; the tree outlives the tool call and is charged
+    # against the gateway's memory budget (t_6d2ffed7). GIT_NO_LAZY_FETCH
+    # (git >= 2.36) turns that into a local error instead of a fetch storm.
+    # A caller that deliberately wants to fetch sets GIT_NO_LAZY_FETCH=0
+    # explicitly, which wins over the default.
+    if "GIT_NO_LAZY_FETCH" not in run_env:
+        run_env["GIT_NO_LAZY_FETCH"] = "1"
     return run_env
 
 
