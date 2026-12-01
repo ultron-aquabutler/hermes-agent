@@ -544,7 +544,7 @@ def test_rate_limit_exit_requeues_without_counting_failure(
     transient throttle.
 
     The rate-limit path has its OWN bounded retry budget (a consecutive
-    streak, ``_RATE_LIMIT_RETRY_LIMIT``), separate from
+    streak, ``kanban.rate_limit_retry_limit``), separate from
     ``consecutive_failures``: a quota wall says nothing about the card's
     quality, but an UNBOUNDED retry against the same wall re-dispatches the
     card forever and re-loads the full context into the assignee's profile
@@ -564,7 +564,7 @@ def test_rate_limit_exit_requeues_without_counting_failure(
 
         # Stay under the bounded rate-limit budget: these hits must requeue to
         # ``ready`` and leave ``consecutive_failures`` at 0.
-        for i in range(_kbd._RATE_LIMIT_RETRY_LIMIT - 1):
+        for i in range(_kbd.DEFAULT_RATE_LIMIT_RETRY_LIMIT - 1):
             pid = 70000 + i
             # Claim to open a real run (so detect_crashed_workers can close
             # it with a rate_limited outcome), then point the claim at this
@@ -612,13 +612,21 @@ def test_rate_limit_exit_requeues_without_counting_failure(
 def test_rate_limit_streak_trips_breaker_after_limit(
     kanban_home, monkeypatch,
 ):
-    """After ``_RATE_LIMIT_RETRY_LIMIT`` CONSECUTIVE rate-limited requeues the
-    card parks ``blocked`` instead of being re-dispatched forever.
+    """After ``kanban.rate_limit_retry_limit`` CONSECUTIVE rate-limited
+    requeues the card is PARKED with a bounded cooldown — not given up, and
+    not blocked for a human.
 
     This is the bound that was missing: the rate-limit path never charged
     ``consecutive_failures``, so the ordinary breaker never tripped and the
     card was released to ``ready`` on every cooldown expiry — an unbounded
     retry loop that burned tokens in the assignee's profile (t_911cf02a).
+
+    The bound used to END the card (flip it to ``blocked`` + ``gave_up``,
+    firing a per-card notification). It now PARKS the card: the card stays
+    ``ready``, a ``quota_parked`` event records a provider-aware deadline,
+    and the respawn guard holds it until that deadline. A quota wall is not
+    the card's fault and it is not terminal — the provider resets
+    (t_aa941a8e).
     """
     import hermes_cli.kanban_db as _kb
     from hermes_cli import kanban_db_dispatch as _kbd
@@ -630,7 +638,7 @@ def test_rate_limit_streak_trips_breaker_after_limit(
         host = _kb._claimer_id().split(":", 1)[0]
         tid = kb.create_task(conn, title="rl-loop", assignee="a")
 
-        for i in range(_kbd._RATE_LIMIT_RETRY_LIMIT):
+        for i in range(_kbd.DEFAULT_RATE_LIMIT_RETRY_LIMIT):
             pid = 71000 + i
             kb.claim_task(conn, tid, claimer=f"{host}:rl{i}")
             conn.execute(
@@ -645,27 +653,48 @@ def test_rate_limit_streak_trips_breaker_after_limit(
             assert tid not in crashed  # still not a crash
 
             task = kb.get_task(conn, tid)
-            if i < _kbd._RATE_LIMIT_RETRY_LIMIT - 1:
+            if i < _kbd.DEFAULT_RATE_LIMIT_RETRY_LIMIT - 1:
                 assert task.status == "ready", (
                     f"hit {i}: under the budget the card must requeue ready, "
                     f"got {task.status}"
                 )
                 assert task.consecutive_failures == 0
 
-        # At the limit the breaker trips and the card is parked for a human.
+        # At the limit the card is PARKED, not blocked and not given up.
         task = kb.get_task(conn, tid)
-        assert task.status == "blocked", (
-            f"at the rate-limit budget the card must park blocked, "
+        assert task.status == "ready", (
+            f"at the rate-limit budget the card must stay ready and parked, "
             f"got {task.status}"
         )
-        assert tid in getattr(_kbd.detect_crashed_workers, "_last_auto_blocked", [])
+        assert task.consecutive_failures == 0, (
+            "a quota wall must never charge the card's failure count"
+        )
+
+        # The park is recorded as a ``quota_parked`` event — NOT a ``gave_up``,
+        # and it never blocks the card.
+        kinds = [
+            r["kind"]
+            for r in conn.execute(
+                "SELECT kind FROM task_events WHERE task_id = ? ORDER BY id",
+                (tid,),
+            ).fetchall()
+        ]
+        assert "quota_parked" in kinds, (
+            f"the budget must park the card, event kinds={kinds}"
+        )
+        assert "gave_up" not in kinds, (
+            f"a quota wall must never give the card up, event kinds={kinds}"
+        )
+        assert "blocked" not in kinds, (
+            f"a quota wall must never block the card, event kinds={kinds}"
+        )
 
         # The reason names the quota wall so an operator can act on it.
         assert task.last_failure_error and "rate-limited" in task.last_failure_error
 
-        # And it stays parked: recompute_ready must not resurrect it.
+        # And it stays dispatchable: recompute_ready must not bury it.
         kb.recompute_ready(conn)
-        assert kb.get_task(conn, tid).status == "blocked"
+        assert kb.get_task(conn, tid).status == "ready"
 
 
 def test_rate_limit_budget_trips_board_wide_for_already_ready_card(
@@ -698,7 +727,7 @@ def test_rate_limit_budget_trips_board_wide_for_already_ready_card(
         # directly isolates the board-wide logic under test; the per-death
         # accounting is covered by the sibling test.
         now = int(time.time())
-        for i in range(_kbd._RATE_LIMIT_RETRY_LIMIT):
+        for i in range(_kbd.DEFAULT_RATE_LIMIT_RETRY_LIMIT):
             conn.execute(
                 "INSERT INTO task_runs (task_id, status, outcome, started_at, "
                 "ended_at, error, metadata) VALUES (?,?,?,?,?,?,?)",
@@ -719,7 +748,7 @@ def test_rate_limit_budget_trips_board_wide_for_already_ready_card(
 
         # The card is over budget and still dispatchable.
         assert kb.get_task(conn, tid).status == "ready"
-        assert _kbd._rate_limit_streak(conn, tid) >= _kbd._RATE_LIMIT_RETRY_LIMIT
+        assert _kbd._rate_limit_streak(conn, tid) >= _kbd.DEFAULT_RATE_LIMIT_RETRY_LIMIT
 
         # The board-wide candidate sweep must find it...
         candidates = _kbd._rate_limit_candidates(conn)
@@ -732,15 +761,52 @@ def test_rate_limit_budget_trips_board_wide_for_already_ready_card(
         blocked = _kbd._account_rate_limits(conn, candidates)
         assert tid in blocked
 
+        # The park is NOT a give-up: the card stays dispatchable and is never
+        # handed to a human as broken. The card did not FAIL, so its
+        # ``last_failure_error`` stays untouched — the quota text lives in the
+        # ``quota_parked`` event payload instead.
         task = kb.get_task(conn, tid)
-        assert task.status == "blocked", (
-            f"an already-over-budget card must park blocked, got {task.status}"
+        assert task.status == "ready", (
+            f"an already-over-budget card must stay ready and parked, "
+            f"got {task.status}"
         )
-        assert task.last_failure_error and "rate-limited" in task.last_failure_error
+        assert task.consecutive_failures == 0, (
+            "a quota wall must never charge the card's failure count"
+        )
 
-        # And it stays parked.
+        rows = conn.execute(
+            "SELECT kind, payload FROM task_events WHERE task_id = ? ORDER BY id",
+            (tid,),
+        ).fetchall()
+        kinds = [r["kind"] for r in rows]
+        assert "quota_parked" in kinds, (
+            f"the board-wide budget must park the card, event kinds={kinds}"
+        )
+        assert "gave_up" not in kinds, (
+            f"a quota wall must never give the card up, event kinds={kinds}"
+        )
+        assert "blocked" not in kinds, (
+            f"a quota wall must never block the card, event kinds={kinds}"
+        )
+
+        # The park payload names the quota wall and carries a bounded,
+        # provider-aware deadline the respawn guard can honour.
+        payload = json.loads(
+            next(r["payload"] for r in rows if r["kind"] == "quota_parked")
+        )
+        assert "rate-limited" in payload["error"], (
+            f"the park must name the quota wall, payload={payload}"
+        )
+        assert payload["parked_until"] > payload["park_seconds"], (
+            f"the park must carry a future deadline, payload={payload}"
+        )
+        assert payload["parked_until"] - int(time.time()) <= payload["park_seconds"], (
+            f"the park deadline must be bounded, payload={payload}"
+        )
+
+        # And it stays dispatchable.
         kb.recompute_ready(conn)
-        assert kb.get_task(conn, tid).status == "blocked"
+        assert kb.get_task(conn, tid).status == "ready"
 
 
 def test_rate_limit_candidates_skip_terminal_and_parked_cards(
@@ -827,7 +893,7 @@ def test_rate_limit_streak_resets_on_a_successful_run(
 
         # So a fresh burst of rate-limits starts from zero again and does NOT
         # trip the breaker on the second burst's first hit.
-        for i in range(_kbd._RATE_LIMIT_RETRY_LIMIT - 1):
+        for i in range(_kbd.DEFAULT_RATE_LIMIT_RETRY_LIMIT - 1):
             kb.claim_task(conn, tid, claimer=f"{host}:rlb{i}")
             conn.execute("UPDATE tasks SET worker_pid=? WHERE id=?", (72100 + i, tid))
             conn.commit()

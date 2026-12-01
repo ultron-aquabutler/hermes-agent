@@ -484,7 +484,33 @@ Three properties are worth reading off that trace:
 3. No `gave_up` event is ever written for a quota wall.
 
 The unit test group covering this is
-`tests/hermes_cli/test_kanban_quota_park.py` (13 tests).
+`tests/hermes_cli/test_kanban_quota_park.py` (13 tests), plus
+`tests/hermes_cli/test_kanban_quota_park_release.py` and
+`tests/hermes_cli/test_kanban_quota_park_repark.py` for the release and
+re-park invariants.
+
+### Verified live (2026-12-01, `homelab` board)
+
+Measured on the live board DB, counting `task_events` from the moment the fix
+went live (2026-11-30 06:16:52Z, gateway restart):
+
+| Signal | Value |
+|---|---|
+| Quota-driven `gave_up` events | **0** |
+| Total `gave_up` events | 6 (all `crashed`=4 / `timed_out`=2 — genuine card failures) |
+| `quota_parked` events | 2417 across 70 distinct cards |
+| `rate_limited` runs | 415 |
+| `completed` runs (work resumed) | 100 |
+
+The `gave_up` volume is the number that moved: the 2026-11-29 storm peaked at
+**301 give-ups in a single hour**; the current rate is single digits per hour,
+and **zero** of them are quota-driven. The 6 that remain are exactly the
+card-level failures that *should* notify.
+
+The freeze is also gone. `t_5c5fd8c5` — one of the 35 cards Vision reported
+frozen on 2026-12-01 01:49Z — now reads `status=ready`,
+`consecutive_failures=0`, and its stale park stamp has been cleared: it is
+dispatchable, not pinned.
 
 ### Parking a hot card manually
 
@@ -734,6 +760,7 @@ sweep's transaction. It must run outside — see *Architecture* above.
 
 | Date | Change | Commit |
 |---|---|---|
+| 2026-12-01 | **Stale tests updated to the park contract** (`t_aa941a8e` follow-up). `a09c38a3a6` replaced the module constant `_RATE_LIMIT_RETRY_LIMIT` with the configurable `DEFAULT_RATE_LIMIT_RETRY_LIMIT` / `_resolve_rate_limit_retry_limit()`, and changed the budget's terminal outcome from "flip the card to `blocked` + `gave_up`" to "park the card with a bounded cooldown". Four tests in `tests/hermes_cli/test_kanban_db.py` were left behind by that refactor — they referenced the deleted constant and asserted the old give-up semantics (`status == "blocked"`, the card in `_last_auto_blocked`, and `last_failure_error` naming the quota wall). They failed with `AttributeError: module 'hermes_cli.kanban_db_dispatch' has no attribute '_RATE_LIMIT_RETRY_LIMIT'` on every run since 2026-11-30. They now assert the park contract: the card stays `ready`, `consecutive_failures` stays 0, a `quota_parked` event is written, **no** `gave_up` and **no** `blocked` event is written, and the park payload carries a bounded future deadline. The board-wide test additionally checks the payload's `error`/`parked_until`/`park_seconds` rather than `tasks.last_failure_error` — the park deliberately does not touch `last_failure_error`, because the card did not fail. Baseline comparison against a clean `git archive HEAD` checkout: the baseline fails **11** tests in that pair of files, the updated tree fails **3** — the 3 that remain fail identically on the baseline (pre-existing, unrelated to the quota path). | `t_aa941a8e` |
 | 2026-12-01 | **The guard EVENT is written once per (reason, bound), not once per tick** (`t_3d00480e`). `_dispatch_lane_task()` wrote a `respawn_guarded` row for every guarded card on every dispatcher tick, unconditionally. A legitimately parked card — one behind a provider quota wall, where the provider's stated reset time can be an hour out — therefore accumulated one row per tick for the whole park: 1,045 rows on each of three `aquabutler` cards, with the underlying state never changing. That is the residual event storm (it grew the `homelab` board DB to 131MB with 223k guard events, and it buried the rows that actually mattered). The row is now written once per **(reason, bound)**: the reason (`quota_parked`, `quota_cooldown`, `blocker_auth`, `rate_limit_cooldown`, `recent_success`, `active_pr`) plus the deadline that limits it — the provider's stated reset time for `quota_parked`, the latest ended run plus the quota-block window for `quota_cooldown`. It is re-emitted when the reason changes, when the bound changes (the provider pushed its reset time out), or when something else happened on the card since, so `hermes kanban tail` stays current and still shows WHY the card looks stuck. Mirrors the pattern already used for `skipped_nonspawnable` in the same function. New helper `_guard_bound_deadline()`; regression test `tests/hermes_cli/test_kanban_respawn_guard_event_dedupe.py` (5 cases: ten ticks write one row; a changed deadline re-emits; an intervening event re-emits; the row still names the reason; unbounded reasons carry no deadline) — verified RED on the pre-fix commit (5 failed) and GREEN after (5 passed). | `t_3d00480e` |
 | 2026-12-01 | **An ELAPSED quota park is RELEASED, not re-parked** (`t_3d00480e`). `_account_rate_limits()` now skips a card that still carries a park stamp — **expired or not** — instead of skipping only a *live* deadline. The stamp is the guard's to consume: `check_respawn_guard()` clears it when the deadline elapses and the card resumes on its own; only a NEW `rate_limited` run (which carries no stamp) may park it again, which is what keeps the park bounded. This closes the **EXPIRED** half of the re-park loop (the LIVE half was `74ee2c8f6c`). Root cause was a phase-ordering defect: `_dispatch_once_locked()` runs the reclaim phase (`_run_reclaim_phase()` → `_account_rate_limits()`) **before** the spawn phase (where `check_respawn_guard()` runs), so at the tick where the deadline elapsed the reclaim phase re-parked the card with a fresh `now + park_seconds` deadline and the spawn phase saw that brand-new live deadline and returned `"quota_parked"` — no attempt, streak frozen, re-parked again next tick. **Symptom:** 35 `homelab` cards in `ready` with a live `quota_parked` guard and zero run attempts, while the provider was healthy (zero new `rate_limited` runs). Regression test `tests/hermes_cli/test_kanban_quota_park_release.py` (4 cases: the reclaim phase must not re-park an expired card; the guard releases the expired card and clears the stamp; a NEW rate-limited run parks it again; the park never escalates to a `give_up`) — verified RED on the pre-fix commit and GREEN after. | `t_3d00480e` |
 | 2026-11-30 | **Page published** to the Obsidian vault at `Homelab/10-Services/Kanban/kanban-rate-limit-retry-budget.md` and verified byte-for-byte against the repo source, on both the vault API and the canonical NFS mount. The vault copy had been stale — it predated the re-park-loop section added by `74ee2c8f6c` — and was re-published from this file. The live-park guard confirmed present at HEAD (`git show HEAD:hermes_cli/kanban_db_dispatch.py \| grep -c "park_until is not None and park_until > int"` → 1) and confirmed **absent** in `a09c38a3a6` (→ 0), i.e. it was added by `74ee2c8f6c`. | `74ee2c8f6c` |
