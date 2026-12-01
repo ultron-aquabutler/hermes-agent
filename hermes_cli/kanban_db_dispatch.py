@@ -1639,6 +1639,45 @@ def _quota_park_deadline(conn: sqlite3.Connection, task_id: str) -> Optional[int
         return None
 
 
+def _guard_bound_deadline(
+    conn: sqlite3.Connection, task_id: str, guard_reason: str
+) -> Optional[int]:
+    """The epoch deadline that bounds a card's current respawn-guard reason.
+
+    Two guard reasons are bounded by a wall-clock deadline, and that deadline is
+    part of the card's state: if it changes, the card's situation has changed
+    and the ``respawn_guarded`` row should be re-emitted.
+
+    - ``quota_parked`` — the provider's own stated reset time, carried on the
+      card's most recent ``rate_limited`` run.
+    - ``quota_cooldown`` — the quota-text cooldown anchored on the latest ended
+      run, i.e. that run's ``ended_at`` plus the quota-block window.
+
+    Every other reason (``blocker_auth``, ``rate_limit_cooldown``,
+    ``recent_success``, ``active_pr``) is bounded by a policy constant rather
+    than by a per-card deadline, so it returns ``None`` and the row is emitted
+    once per reason.
+
+    Returns ``None`` when the deadline cannot be determined — the caller then
+    treats the reason as unbounded, which is the safe direction (emit once).
+    """
+    if guard_reason == "quota_parked":
+        return _quota_park_deadline(conn, task_id)
+    if guard_reason == "quota_cooldown":
+        row = conn.execute(
+            "SELECT ended_at FROM task_runs WHERE task_id = ? AND ended_at IS NOT NULL "
+            "ORDER BY ended_at DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if row is None or row["ended_at"] is None:
+            return None
+        quota_block = _kb._resolve_quota_block_seconds()
+        if quota_block <= 0:
+            return None
+        return int(row["ended_at"]) + quota_block
+    return None
+
+
 def _clear_quota_park_deadline(conn: sqlite3.Connection, task_id: str) -> None:
     """Consume a card's quota-park deadline once it has elapsed.
 
@@ -3464,9 +3503,31 @@ def _dispatch_lane_task(
         # the operator's intent ("default") was perfectly clear (#27145). Mutating the row (not just the
         # in-memory view) keeps diagnostics and the board state consistent: the task is now legitimately
         # owned by ``kanban.default_assignee``, not "unassigned but secretly routed".
+        #
+        # Write ONCE per (reason, bound) rather than once per tick. A card that is
+        # legitimately parked (``quota_parked`` — the provider's own stated reset
+        # time can be an hour out) or in a bounded cooldown used to write one row
+        # per dispatcher tick for the whole park: 1,045 rows on each of three
+        # aquabutler cards, 30+ rows/hour on cards whose state never changed.
+        # That is the event storm, and it is what grew the homelab board DB to
+        # 131MB. The dedupe mirrors ``skipped_nonspawnable`` above: emit the row
+        # when the reason changes, when the bounding deadline changes, or when
+        # something else happened on the card since — so ``tail`` still shows
+        # WHY the card looks stuck, and a repeat is not one row per tick forever.
         if not dry_run:
             with _kb.write_txn(conn):
-                _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
+                payload = {
+                    "reason": guard_reason,
+                    "until": _guard_bound_deadline(conn, task_id, guard_reason),
+                }
+                last = conn.execute(
+                    "SELECT kind, payload FROM task_events WHERE task_id = ? "
+                    "ORDER BY created_at DESC, id DESC LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                if (last is None or last["kind"] != "respawn_guarded"
+                        or last["payload"] != _kb._json_or_null(payload)):
+                    _kb._append_event(conn, task_id, "respawn_guarded", payload)
         return False
 
     def _count_spawn(name: str) -> None:
