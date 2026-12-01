@@ -450,6 +450,29 @@ gateway is running stale code. If `parked_until` keeps moving forward, the
 provider is extending its reset time — that is the provider-aware behaviour
 working as designed, bounded at 24 hours per park.
 
+**A deadline that is in the past and keeps being replaced by a future one is
+the freeze** (the elapsed re-park loop, described under *Cards spin on the
+quota-park path* below). The signature: `parked_until` is always exactly
+`now + 3600`, it advances by exactly one park interval on every event, and
+the card's rate-limit **streak stays frozen** at the same value for hours —
+because the card never gets an attempt, so the streak never breaks and the
+next reclaim re-parks it. Check the streak and the attempt count together:
+
+```bash
+sqlite3 -header -column \
+  "file:/home/serveradmin/.hermes/kanban/boards/homelab/kanban.db?mode=ro" \
+  "SELECT t.id,
+          (SELECT COUNT(*) FROM task_runs r
+            WHERE r.task_id = t.id AND r.outcome = 'rate_limited') AS rl_runs,
+          (SELECT MAX(started_at) FROM task_runs r WHERE r.task_id = t.id) AS last_attempt
+     FROM tasks t WHERE t.id = '<task_id>';"
+```
+
+If `rl_runs` climbs while `last_attempt` does not move, the card is being
+re-parked and never re-dispatched — the freeze. Fix: restart the gateway so
+the post-fix guards load (the stale-import trap), and clear the stale stamp
+with `_clear_quota_park_deadline()` so the card gets one honest attempt.
+
 ### Cards spin on the quota-park path and never reach the provider
 
 **Symptom (2026-11-30, `t_3d00480e`):** 49 cards spun on the quota-park path,
@@ -466,13 +489,13 @@ deadline on every tick, so the deadline always sat in the future and the card
 never got a chance to try the provider again. Two guards now prevent it, and
 both are load-bearing:
 
-- In the park loop, a card that is already parked behind a live deadline is
-  **skipped** — it is neither re-parked nor allowed to push the deadline
-  forward:
+- In the park loop, a card that **still carries a park stamp** is skipped —
+  it is neither re-parked nor allowed to push the deadline forward. The stamp
+  is the guard's to consume, so the reclaim phase must not extend the hold
+  whether the deadline is still live **or has already elapsed**:
 
   ```python
-  park_until = _quota_park_deadline(conn, tid)
-  if park_until is not None and park_until > int(time.time()):
+  if _quota_park_deadline(conn, tid) is not None:
       continue
   ```
 
@@ -487,6 +510,29 @@ both are load-bearing:
           return "quota_parked"
       _clear_quota_park_deadline(conn, task_id)
   ```
+
+**The elapsed case is a separate freeze, and it is load-bearing too.**
+`_dispatch_once_locked` runs the reclaim phase (`_run_reclaim_phase` →
+`_account_rate_limits`) **before** the spawn phase (where
+`check_respawn_guard` runs). When the reclaim phase skipped only a *live*
+deadline, the tick at which the deadline **elapsed** re-parked the card with
+a fresh `now + park_seconds` deadline. The spawn phase then saw that
+brand-new live deadline and returned `"quota_parked"` — so the card never got
+an attempt, the streak never broke, and the next tick re-parked it again.
+Frozen forever, against a provider wall that had in fact lifted hours
+earlier (2026-11-30 13:04Z / 2026-12-01 01:49Z):
+
+```
+t_b6e92eb7  streak=5  park 17:25:32 -> 18:25:32
+            streak=5  park 18:25:50 -> 19:25:50
+            streak=5  park 19:25:51 -> 20:25:51   ... unchanged, no attempt
+```
+
+The card is released only when the **guard** consumes the elapsed stamp — the
+reclaim phase must leave that stamp alone. A **new** rate-limited run (one
+that carries no stamp) is what parks the card again, which is what keeps the
+park bounded: the card comes back, tries, and is re-parked only if the wall
+is genuinely still up.
 
 **Detect it** by counting park events per card over a window — a healthy card
 parks a handful of times, not a hundred:
@@ -550,6 +596,10 @@ actually serve the request. No amount of unblocking clears a card on its own.
 - `hermes_cli/kanban_worker_client.py` — the managed-worker trailer writer.
 - `tests/hermes_cli/test_kanban_quota_park.py` — park, cooldown and
   burst-shaping tests (new in `a09c38a3a6`).
+- `tests/hermes_cli/test_kanban_quota_park_release.py` — the elapsed-park
+  release contract: the reclaim phase must not re-park a card whose stamp has
+  expired, the guard releases it, and a **new** rate-limited run parks it
+  again (new in the elapsed-re-park fix).
 - `tests/hermes_cli/test_kanban_worker_exit_trailer_run_scope.py` — run-scope
   tests (new in `a09c38a3a6`).
 - `tests/hermes_cli/test_kanban_worker_exit_trailer.py` — updated for the
@@ -603,6 +653,7 @@ the fix `81 failed, 692 passed, 5 skipped`; committed HEAD without it
 
 | Date | Change | Commit |
 |---|---|---|
+| 2026-12-01 | **The elapsed-park freeze fixed** — `_account_rate_limits()` now skips any card that still carries a park stamp, whether the deadline is live **or** already elapsed. Previously only a *live* deadline was skipped, so at the tick where the deadline elapsed the reclaim phase (which runs **before** the spawn phase) re-parked the card with a fresh `now + 3600` deadline; the spawn phase's `check_respawn_guard` then held it again, the card never got an attempt, the streak never broke, and the next tick re-parked it. Measured on the live board: 35 cards frozen with **zero** attempts (`t_205bb43b`, `t_5faeee7f`, `t_003f7bca`, `t_b6e92eb7`, …), the park deadline advancing by exactly +3600 s per event and the streak frozen for hours — against a provider wall that had in fact lifted hours earlier (last real HTTP 429 at 2026-11-30 18:14:04Z, last `rate_limited` run at 19:53:53Z). The stamp is now the **guard's** to consume: the card resumes on its own when the deadline elapses, and only a **new** rate-limited run parks it again — which is what keeps the park bounded. 4 new regression tests in `tests/hermes_cli/test_kanban_quota_park_release.py` (1 fails without the fix, all 4 pass with it); 25 pass across the three quota-park suites, 49 across the quota-park + exit-trailer suites. This page's code snippet and the *A card is parked and never resumes* troubleshooting entry were updated to match the new behaviour, and the freeze's detection query was added. | (this commit) |
 | 2026-11-30 | **Page published** to the Obsidian vault at `Homelab/10-Services/Kanban/kanban-notifier-burst-cap.md` and verified byte-for-byte against the repo source, on both the vault API and the canonical NFS mount (the vault copy had been stale — it predated the two burst-control auditing subtleties — and was re-published from this file). Every figure on this page was re-verified against the live `homelab` board on 2026-11-30: 159 `gave_up` across 55 cards in the 05:00Z hour; 119 `gave_up` across 56 cards and 56 `quota_parked` between the commit and the restart; last `gave_up` 06:10:43Z; zero `gave_up` after the 06:16:53Z restart; 49 distinct cards parked after it; the 05:42:42Z/05:42:43Z `quota_parked` wave and the 05:43:39Z `gave_up` wave are the **same 50 cards** (identical sets, gap 57 s). Test suites re-run at HEAD: 37 passed. | `ef1c0a928b` |
 | 2026-11-30 | **Figures re-verified against the live `homelab` board** and three claims corrected: (a) the 2026-11-29 `gave_up` hour table is now the **complete** table — the 14:00Z hour (90 events / 31 cards) and the 21, 22 and 23:00Z hours were missing; (b) the subscription count was wrong — the board carried **251** subscription rows when the storm began, not 264, and the rows are **not** all Bryan's DM (**259** of today's **265** point at the DM `8943042074`, **6** at the WA Services group `-1004452024623`); (c) the **16:00Z–20:10Z** window figure was kept but disambiguated — 523 events / 57 cards is the **bounded** window, while the five *full* hours 16–20 give 774 / 58. Added the `t_3d00480e` re-park-loop failure mode (49 cards, ~109 parks each) as a named troubleshooting entry with a detection query, since the code comments it but the page previously only cross-referenced the card. | `0292c13ac5` |
 | 2026-11-30 | **Page created** by @librarian for `t_26b03223`, documenting the doc-in-commit half of `a09c38a3a6`: the notifier burst cap (per-chat cap, provider-incident collapse, member truncation, fingerprint dedupe), the removal of failure kinds from the agent wake path, the run-scoped exit trailer, and the stale-import operational lesson with its measured 2026-11-30 timeline. | `a09c38a3a6` |
