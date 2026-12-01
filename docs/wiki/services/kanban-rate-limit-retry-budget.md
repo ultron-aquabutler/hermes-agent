@@ -227,10 +227,27 @@ Without this ordering the park was decorative: the card sat in `ready` and the
 generic 5-minute rate-limit cooldown let it straight back into the wall that
 had just parked it.
 
-### A live park is never extended (the re-park loop)
+### A parked card is never re-parked (the re-park loop)
 
-A park must be **idempotent while it is live**. `_account_rate_limits()` skips
-any card whose existing park deadline is still in the future:
+A park must be **idempotent**. `_account_rate_limits()` skips any card that
+still carries a park stamp — **expired or not**:
+
+```python
+if _quota_park_deadline(conn, tid) is not None:
+    continue
+```
+
+The stamp is the **guard's** to consume. `check_respawn_guard()` clears it when
+the deadline elapses and lets the card resume on its own; only a NEW
+`rate_limited` run (which carries no stamp) may park the card again. That is
+what keeps the park **bounded**: the card comes back, tries, and if the wall
+is still up it is parked again with a fresh deadline.
+
+Two distinct bugs lived here, and the difference matters:
+
+**The LIVE case** (fixed by `74ee2c8f6c`) — the deadline was still in the
+future and the reclaim phase pushed it forward anyway. The guard skipped only
+a *live* deadline:
 
 ```python
 park_until = _quota_park_deadline(conn, tid)
@@ -238,8 +255,41 @@ if park_until is not None and park_until > int(time.time()):
     continue
 ```
 
-Without this guard the park was self-extending, and the card could never reach
-the provider to discover the wall had lifted:
+**The EXPIRED case** (fixed by the commit in this page's Change History) — the
+deadline had *just* elapsed. `_dispatch_once_locked()` runs the **reclaim**
+phase (`_run_reclaim_phase()` → `_account_rate_limits()`) **before** the
+**spawn** phase (where `check_respawn_guard()` runs). So at the tick where the
+deadline elapsed, the reclaim phase re-parked the card with a FRESH
+`now + park_seconds` deadline. The spawn phase then saw that brand-new live
+deadline and returned `"quota_parked"` — the card never got an attempt, the
+streak never broke, and the next tick re-parked it again. Frozen forever, with
+a provider wall that had in fact lifted hours earlier:
+
+```
+t_b6e92eb7  streak=5  park 17:25:32 -> 18:25:32
+            streak=5  park 18:25:50 -> 19:25:50   ... no attempt
+```
+
+**Symptom (2026-11-30 13:04Z / 2026-12-01 01:49Z):** 35 cards on `homelab`
+sat in `ready` with a live `quota_parked` guard and **zero run attempts**,
+some since 03:26Z the previous day. Every park event advanced the deadline by
+exactly +3600 s while the rate-limit **streak stayed frozen** at the same
+value for hours. The provider was healthy throughout — zero new `rate_limited`
+runs. The cards could never reach the provider to find that out.
+
+**Symptom in one line:** a `quota_parked` deadline that advances by a whole
+fresh park on every tick, with **no worker attempt in between** and an
+unchanged streak.
+
+Note the trap this exposed: a `parked_until` that keeps moving forward looks
+identical to a provider that keeps extending its reset time. It is not. A
+provider-driven extension changes the park **seconds**, and it is bounded at
+24 hours per park. A re-park loop advances the deadline by a whole fresh park
+on **every tick** and is unbounded — see
+[Troubleshooting](#a-card-is-stuck-parked-and-never-resumes).
+
+Without the guard entirely the park was self-extending, and the card could
+never reach the provider to discover the wall had lifted:
 
 1. `_rate_limit_candidates()` selects every `ready`/`running` card with **any**
    `rate_limited` run — it does not exclude a card that is already parked.
@@ -549,12 +599,27 @@ sqlite3 -header -column \
 
 - **`parks` high, `distinct_runs` = 1** → the **re-park loop**: every tick
   re-parked the same stale run and pushed the deadline forward a whole park.
-  The card can never dispatch. The fix is the "live park is never extended"
-  guard in `_account_rate_limits()`; until it is loaded, the card must be
-  moved out of `ready` (e.g. to `triage`) to stop the re-park.
+  The card can never dispatch. The fix is the "a parked card is never
+  re-parked" guard in `_account_rate_limits()` — it must skip a card that
+  still carries a park stamp, **expired or not**. Until it is loaded, the card
+  must be moved out of `ready` (e.g. to `triage`) to stop the re-park.
 - **`distinct_runs` > 1** → the provider really is extending its reset time.
   That is the provider-aware behaviour working as designed, and it is bounded
   at 24 hours per park.
+
+A third check separates a re-park loop from a genuine provider wall: a re-park
+loop runs with **no worker attempt in between** and the rate-limit **streak
+frozen** at the same value. A provider wall that keeps extending its reset
+time produces a *new* `rate_limited` run each time.
+
+```bash
+# Is the streak changing, and is anything actually dispatching?
+sqlite3 -header -column \
+  "file:/home/serveradmin/.hermes/kanban/boards/homelab/kanban.db?mode=ro" \
+  "SELECT task_id, COUNT(*) AS attempts
+     FROM task_runs WHERE task_id = '<task_id>' AND started_at >= strftime('%s','now') - 86400
+    GROUP BY task_id;"
+```
 
 Also confirm the running gateway actually has the fix loaded — a park guard
 that exists in the working tree but not in the booted commit will reproduce
@@ -564,8 +629,27 @@ this exactly:
 cd /home/serveradmin/.hermes/hermes-agent
 git show HEAD:hermes_cli/kanban_db_dispatch.py \
   | grep -c "park_until is not None and park_until > int"
-# 0 = the booted commit does NOT have the guard; reload required.
+# 0 = the booted commit does NOT have the LIVE guard; reload required.
+
+git show HEAD:hermes_cli/kanban_db_dispatch.py \
+  | grep -c "if _quota_park_deadline(conn, tid) is not None:"
+# 0 = the booted commit does NOT have the EXPIRED guard either; reload required.
 ```
+
+Note that the **working tree** and the **booted commit** are different things,
+and so is the **running process**: the dispatcher lives in the long-lived
+gateway process, which keeps the module it imported at startup. A fix that is
+committed but not yet loaded by a restarted gateway reproduces this symptom
+exactly. Verify the *running* module, not the file:
+
+```bash
+# Run the guard from the DEPLOYED module against the LIVE board:
+#   check_respawn_guard(conn, '<task_id>') must not be "quota_parked".
+```
+
+**Do not clear `last_failure_error` by hand** to release a card. That hides
+the defect and the next quota wall re-creates it. Fix the code, then release
+the card with a one-off unblock.
 
 ### Hundreds of cards failed and you got one DM instead of hundreds
 
@@ -589,6 +673,10 @@ sweep's transaction. It must run outside — see *Architecture* above.
 - `gateway/kanban_watchers_notifier.py` — the batched failure notification.
 - `locales/*.yaml` — the `gateway.kanban.ping.failure_batch_header` message.
 - `tests/hermes_cli/test_kanban_quota_park.py` — the park and batching tests.
+- `tests/hermes_cli/test_kanban_quota_park_release.py` — the regression tests
+  for the expired-park release (the reclaim phase must not re-park an expired
+  card; the guard releases it; a NEW rate-limited run parks it again; the
+  park never escalates to a `give_up`).
 
 ## See Also
 
@@ -611,6 +699,7 @@ sweep's transaction. It must run outside — see *Architecture* above.
 
 | Date | Change | Commit |
 |---|---|---|
+| 2026-12-01 | **An ELAPSED quota park is RELEASED, not re-parked** (`t_3d00480e`). `_account_rate_limits()` now skips a card that still carries a park stamp — **expired or not** — instead of skipping only a *live* deadline. The stamp is the guard's to consume: `check_respawn_guard()` clears it when the deadline elapses and the card resumes on its own; only a NEW `rate_limited` run (which carries no stamp) may park it again, which is what keeps the park bounded. This closes the **EXPIRED** half of the re-park loop (the LIVE half was `74ee2c8f6c`). Root cause was a phase-ordering defect: `_dispatch_once_locked()` runs the reclaim phase (`_run_reclaim_phase()` → `_account_rate_limits()`) **before** the spawn phase (where `check_respawn_guard()` runs), so at the tick where the deadline elapsed the reclaim phase re-parked the card with a fresh `now + park_seconds` deadline and the spawn phase saw that brand-new live deadline and returned `"quota_parked"` — no attempt, streak frozen, re-parked again next tick. **Symptom:** 35 `homelab` cards in `ready` with a live `quota_parked` guard and zero run attempts, while the provider was healthy (zero new `rate_limited` runs). Regression test `tests/hermes_cli/test_kanban_quota_park_release.py` (4 cases: the reclaim phase must not re-park an expired card; the guard releases the expired card and clears the stamp; a NEW rate-limited run parks it again; the park never escalates to a `give_up`) — verified RED on the pre-fix commit and GREEN after. | `t_3d00480e` |
 | 2026-11-30 | **Page published** to the Obsidian vault at `Homelab/10-Services/Kanban/kanban-rate-limit-retry-budget.md` and verified byte-for-byte against the repo source, on both the vault API and the canonical NFS mount. The vault copy had been stale — it predated the re-park-loop section added by `74ee2c8f6c` — and was re-published from this file. The live-park guard confirmed present at HEAD (`git show HEAD:hermes_cli/kanban_db_dispatch.py \| grep -c "park_until is not None and park_until > int"` → 1) and confirmed **absent** in `a09c38a3a6` (→ 0), i.e. it was added by `74ee2c8f6c`. | `74ee2c8f6c` |
 | 2026-11-29 | **Quota walls PARK instead of giving up** (`t_aa941a8e`). The retry budget no longer trips the circuit breaker; it writes a `quota_parked` event and holds the card with a bounded, provider-aware cooldown derived from the provider's stated reset time ("Limit resets at 00:00"). `_RATE_LIMIT_RETRY_LIMIT` became configurable (`kanban.rate_limit_retry_limit`). Failure notifications are batched per destination — one message per board per interval, not one per card. | `t_aa941a8e` |
 | 2026-11-17 | Budget is now evaluated **board-wide** over dispatchable cards (`ready`, `running`) on every reclaim phase, via `_rate_limit_candidates()`. The first version charged only inside `detect_crashed_workers`, so an already-over-budget card sitting in `ready` was never re-evaluated — the budget bounded only the *next* loop. | `e1f6421ca8` |

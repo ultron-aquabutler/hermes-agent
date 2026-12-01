@@ -2281,20 +2281,38 @@ def _account_rate_limits(conn: sqlite3.Connection, task_ids: list) -> list[str]:
             continue
         if streak < rl_limit:
             continue
-        # A card that is ALREADY parked behind a live deadline must not be
-        # parked again: re-parking would (a) write a fresh ``quota_parked``
-        # event on every tick and (b) push the deadline forward forever, so
-        # the card could never reach the provider to find out the wall had
-        # lifted. The guard (``check_respawn_guard``) holds the card until
-        # the deadline elapses; this function must not extend that hold.
+        # A card that is ALREADY parked must not be parked again: re-parking
+        # would (a) write a fresh ``quota_parked`` event on every tick and
+        # (b) push the deadline forward, so the card could never reach the
+        # provider to find out the wall had lifted. The guard
+        # (``check_respawn_guard``) holds the card until the deadline elapses;
+        # this function must not extend that hold.
         #
         # Symptom (2026-11-30): 49 cards spun on the quota-park path, each
         # re-parked every tick against the SAME stale ``rate_limited`` run —
         # 109 ``quota_parked`` events per card, no worker attempt since the
         # original wall. The wall had lifted hours earlier; the cards still
-        # could not dispatch.
-        park_until = _quota_park_deadline(conn, tid)
-        if park_until is not None and park_until > int(time.time()):
+        # could not dispatch. ``74ee2c8f6c8`` fixed the LIVE-deadline case.
+        #
+        # The EXPIRED case is the freeze (2026-11-30 13:04Z / 2026-12-01
+        # 01:49Z): ``_dispatch_once_locked`` runs the reclaim phase
+        # (``_run_reclaim_phase`` -> here) BEFORE the spawn phase (where
+        # ``check_respawn_guard`` runs). This function used to skip only a
+        # LIVE deadline, so at the tick where the deadline ELAPSED the
+        # reclaim phase re-parked the card with a FRESH ``now + park_seconds``
+        # deadline. The spawn phase then saw that brand-new live deadline and
+        # returned ``"quota_parked"`` — the card never got an attempt, the
+        # streak never broke, and the next tick re-parked it again. Frozen
+        # forever, with a provider wall that had in fact lifted hours earlier:
+        #
+        #     t_b6e92eb7  streak=5  park 17:25:32 -> 18:25:32
+        #                 streak=5  park 18:25:50 -> 19:25:50   ... no attempt
+        #
+        # The stamp is the GUARD's to consume: ``check_respawn_guard`` clears
+        # it when the deadline elapses and lets the card resume on its own.
+        # Only a NEW rate-limited run (which carries no stamp) may park the
+        # card again — that is what keeps the park BOUNDED (t_aa941a8e).
+        if _quota_park_deadline(conn, tid) is not None:
             continue
         # Reuse the last rate-limited run's error text — it names the quota
         # wall and is what the operator needs to see.
