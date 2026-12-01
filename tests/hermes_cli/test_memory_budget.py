@@ -161,6 +161,42 @@ class TestEffectiveMaxWorkers:
         cap = mb.effective_max_workers(host)
         assert mb.budget_is_consistent(host, cap, per_worker)
 
+    def test_the_cap_falls_on_a_low_memory_host(self):
+        """A small host must derive a SMALLER cap, not the ceiling.
+
+        The old derivation read ``MemTotal / 512 MiB`` and clamped to [2, 8], so a
+        4096 MiB host still produced 8 workers -- 8 x 1400 MiB is a 2.7x
+        overcommit of that host. The cap is now ``floor(budget / per_worker)``,
+        so it falls with the host's RAM (t_8e8ec4de acceptance criterion 2).
+        """
+        host = 4096 * MIB
+        cap = mb.effective_max_workers(host)
+        assert cap is not None
+        assert cap < mb.DERIVED_MAX_IN_PROGRESS_CEILING, (
+            "a 4096 MiB host must not derive the %d-worker ceiling"
+            % mb.DERIVED_MAX_IN_PROGRESS_CEILING
+        )
+        per_worker = mb.per_worker_memory_max_bytes(host)
+        assert per_worker is not None
+        assert mb.budget_is_consistent(host, cap, per_worker)
+
+    def test_the_cap_tracks_host_ram_across_sizes(self):
+        """The derived cap must be monotonically non-decreasing in host RAM.
+
+        A cap that does not fall when the host shrinks reintroduces the
+        overcommit; a cap that ignores the host entirely never adapts.
+        """
+        sizes = [2048, 4096, 8192, 16006]
+        caps = [mb.effective_max_workers(s * MIB) for s in sizes]
+        assert all(c is not None for c in caps)
+        resolved = [int(c) for c in caps if c is not None]
+        assert resolved == sorted(resolved), (
+            "cap must not decrease as host RAM grows: %r" % (resolved,)
+        )
+        assert resolved[0] < resolved[-1], (
+            "a 2048 MiB host must derive a smaller cap than a 16006 MiB host"
+        )
+
 
 class TestBudgetConsistency:
     def test_consistent_when_it_fits(self):
