@@ -310,13 +310,6 @@ them to `triage`.
 **Symptom in one line:** a card that has many `quota_parked` events and has
 never produced a worker attempt since its last real run.
 
-Note the trap this exposed: a `parked_until` that keeps moving forward looks
-identical to a provider that keeps extending its reset time. It is not. A
-provider-driven extension changes the park **seconds**, and it is bounded at
-24 hours per park. A re-park loop advances the deadline by a whole fresh park
-on **every tick** and is unbounded — see
-[Troubleshooting](#a-card-is-stuck-parked-and-never-resumes).
-
 ### Per-task override
 
 A task's `max_retries` overrides the default allowance, matching the
