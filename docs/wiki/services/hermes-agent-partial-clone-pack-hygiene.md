@@ -794,7 +794,10 @@ and do not "fix" it by weakening the guard.
   issue `git_pack_tidy.py` was written for.
 - [[lsp-gateway-cgroup-footprint]] — the gateway cgroup page; this page is
   the pack-dentangle detail behind its partial-clone root-cause section.
-- [[managed-worker-cgroup-isolation]] — the sibling cgroup-isolation page.
+- [[Homelab/10-Services/Gateway/managed-worker-cgroup-isolation|Managed Worker
+  Cgroup Isolation]] — the sibling cgroup-isolation page (it lives under
+  `Gateway/`, not under `Services/`; the full path is required for the vault
+  link to resolve).
 - **Not** the LSP cgroup-scope defect (`8d8d106e06` / `c73ac90dfb`) and **not**
   the worker-persistence latch (`t_fbfadef3`). Do not conflate.
 
