@@ -32,7 +32,9 @@
 > against the production `~/.hermes` the same suite reports 10 failures —
 > those are the test-only `home_io_guard.py` refusing file I/O against the
 > real home, and they reproduce identically on the untouched base tree. See
-> Operation.
+> Operation. The same artifact affects the `7e3dbce2bc` suites — see
+> [[hermes-agent-partial-clone-pack-hygiene]] § *The regression suites,
+> honestly*.
 
 Obsidian mirror: `Homelab/10-Services/Services/lsp-gateway-cgroup-footprint.md`
 — the vault copy is the canonical published page and carries the same content.
@@ -155,10 +157,18 @@ $ git -C /home/serveradmin/.hermes/hermes-agent config --get remote.origin.promi
 true
 $ git -C /home/serveradmin/.hermes/hermes-agent config --get remote.origin.partialclonefilter
 blob:none
+
+# BEFORE the pack-pile cleanup (t_6fe21111) — the historical measurement:
 $ ls /home/serveradmin/.hermes/hermes-agent/.git/objects/pack/ | wc -l
 83046
 $ du -sh /home/serveradmin/.hermes/hermes-agent/.git/objects/pack/
 2.2G    .git/objects/pack/
+
+# AFTER the cleanup — the current state (measured 2026-12-01):
+$ ls /home/serveradmin/.hermes/hermes-agent/.git/objects/pack/ | wc -l
+55
+$ du -sh /home/serveradmin/.hermes/hermes-agent/.git/objects/pack/
+1.6G    .git/objects/pack/
 ```
 
 A `blob:none` clone keeps only the blobs of the checked-out tree. Any history
@@ -169,6 +179,14 @@ blob**. Each fetched blob lands as its own small pack file in
 `.git/objects/pack/`. The lazy fetch produced **20,761 small pack files /
 83,046 directory entries** on disk, and **every pack file is a permanent
 dentry + inode charged to the cgroup** — 1.01 GB of it.
+
+**That pile has since been cleaned** (card `t_6fe21111`): **14** pack files /
+**55** directory entries, `size-pack` 1.49 GiB, `.git` 1.8 GB, `garbage` 0.
+The on-disk pack directory still *exists* — this is still a partial clone and
+still a `blob:none` repo — but the dentry pile that charged the cgroup is
+gone. The full cleanup procedure, the tool that performs it
+(`hermes_cli/git_pack_tidy.py`) and the recurrence mechanism are documented in
+[[hermes-agent-partial-clone-pack-hygiene]].
 
 The remedy (`7e3dbce2bc`, from `t_6d2ffed7`) refuses unbounded partial-clone
 git scans and reaps abandoned foreground tool-call trees. Live result:
@@ -806,16 +824,32 @@ du -sh /home/serveradmin/.hermes/hermes-agent/.git/objects/pack/
 grep '^slab_reclaimable' "$C/memory.stat"
 ```
 
-Healthy: 83,046 entries on disk (2.2 GB) with `slab_reclaimable` around
-67 MB. **If `slab_reclaimable` climbs back toward 1 GB, a partial-clone scan
+Healthy: **55** entries on disk (1.6 GB pack dir) with `slab_reclaimable`
+around **104 MB** (measured 2026-12-01: 108,739,472 bytes — this is a live
+counter and it drifts, so sample it rather than treating any single printed
+value as a baseline). The pre-cleanup state was 83,046 entries / 2.2 GB with
+`slab_reclaimable` around 67 MB.
+
+**If `slab_reclaimable` climbs back toward 1 GB, a partial-clone scan
 ran.** Find it in the gateway's child process tree and check the command line
 for `git log --all`, `git log -S`, `--find-object`, or `git grep`.
+
+**If the pack-dir entry count climbs back toward thousands**, the same scan
+ran and is writing new pack files. Re-tidy with
+`hermes_cli/git_pack_tidy.py::tidy_partial_clone_packs` — see
+[[hermes-agent-partial-clone-pack-hygiene]] for the full procedure.
+
+> The pack *directory inode* stays large (`stat -c %s .git/objects/pack` →
+> 7,344,128 B) and does not shrink. ext4 does not shrink a directory file
+> once it has grown. The per-entry dentry charge — the thing that hit the
+> gateway cgroup — is what was removed; the inode size is not a remaining
+> problem.
 
 ### Run the regression tests
 
 ```bash
 cd /home/serveradmin/.hermes/hermes-agent
-./venv/bin/python -m pytest tests/agent/lsp/test_resource_bounds.py -q
+.venv/bin/python -m pytest tests/agent/lsp/test_resource_bounds.py -q
 ```
 
 Expected: `29 passed`.
@@ -824,7 +858,7 @@ Expected: `29 passed`.
 
 ```bash
 cd /home/serveradmin/.hermes/hermes-agent
-./venv/bin/python -m pytest tests/agent/lsp/ -q -p no:cacheprovider
+.venv/bin/python -m pytest tests/agent/lsp/ -q -p no:cacheprovider
 ```
 
 Expected on the live tree: `135 passed, 10 failed, 1 skipped`.
@@ -835,7 +869,7 @@ reproduce identically with the change stashed:
 ```bash
 cd /home/serveradmin/.hermes/hermes-agent
 git stash push agent/lsp/manager.py -m "baseline-check"
-./venv/bin/python -m pytest tests/agent/lsp/ -q -p no:cacheprovider --ignore=tests/agent/lsp/test_resource_bounds.py
+.venv/bin/python -m pytest tests/agent/lsp/ -q -p no:cacheprovider --ignore=tests/agent/lsp/test_resource_bounds.py
 git stash pop
 ```
 
@@ -978,9 +1012,15 @@ read the history from a full clone. The guard (`tools/git_history_scan_guard.py`
 from `7e3dbce2bc`) refuses the unbounded shape and sets `GIT_NO_LAZY_FETCH=1`,
 but a bounded scan that still needs blobs **will** fetch them.
 
-The pack pile on disk (83,046 entries / 2.2 GB) is **not** reclaimed by the
-fix — the fix prevents *new* accumulation and the kernel reclaims the dentry
-cache. Cleaning the existing pile up is a separate card (`t_6fe21111`).
+The pack pile on disk (83,046 entries / 2.2 GB) was **not** reclaimed by
+the fix — the fix prevents *new* accumulation and the kernel reclaims the
+dentry cache. Cleaning the existing pile up was a separate card
+(`t_6fe21111`), **which has since run and closed**: the pile is now **14**
+pack files / **55** entries / 1.49 GiB `size-pack`, with `garbage` 0, all
+2,267 refs resolving, all 37 reflog-only commits preserved, and the partial
+clone still able to fetch a missing blob on demand (proven with a negative
+control). Re-tidy after any wide walk — see
+[[hermes-agent-partial-clone-pack-hygiene]].
 
 ### Symptom: the gateway is pinned at `memory.high` and `memory.events: high` climbs
 
@@ -1139,6 +1179,11 @@ difference is that the server's memory still reaches the gateway's budget.
 
 ## See Also
 
+- [[hermes-agent-partial-clone-pack-hygiene]] — the **partial-clone pack**
+  page: why the `blob:none` checkout accumulated 20,761 pack files / 83,046
+  directory entries, the dentry charge that pinned this cgroup at
+  `memory.high`, the cleanup tool (`hermes_cli/git_pack_tidy.py`), and the
+  recurrence mechanism (`7e3dbce2bc`).
 - [[Homelab/10-Services/Services/worker-memory-budget|Worker Memory Budget]]
   (`t_8e8ec4de`) — the **host**-level overcommit fix, and the page that first
   identified the no-operator-anchor mechanism. This page is the
@@ -1169,7 +1214,13 @@ difference is that the server's memory still reaches the gateway's budget.
   [Live verification](#live-verification-2026-11-30).
 - `t_6d2ffed7` — the partial-clone fix (`7e3dbce2bc`): refuse unbounded
   partial-clone git scans, reap abandoned foreground trees.
-- `t_6fe21111` — the remaining on-disk pack-pile cleanup (83,046 pack files /
-  2.2 GB in `.git/objects/pack/`). Separate from the dentry-charge fix.
+- `t_6fe21111` — the on-disk pack-pile cleanup (**closed and verified**:
+  20,761 pack files / 83,046 entries / 2.2 GB → **14** pack files / **55**
+  entries / 1.49 GiB `size-pack`, `garbage` 0, no gateway restart). Separate
+  from the dentry-charge fix. Procedure documented in
+  [[hermes-agent-partial-clone-pack-hygiene]].
+- `t_eac2960d` / `t_afca7c3e` — the librarian documentation cards for the
+  pack-pile cleanup and the `7e3dbce2bc` reaper/guard narrative; folded into
+  [[hermes-agent-partial-clone-pack-hygiene]].
 - `t_dfe89de8` — this page update (live verification + partial-clone root
   cause + the four-signal reading).
