@@ -267,7 +267,7 @@ class TestEscaperAloneCannotFixTheDefect:
         # literally. (The '<b>' prefix survives because '<' is not a
         # MarkdownV2 reserved character -- which is exactly why the escaper
         # cannot fix this and the send mode must.)
-        mdv2_text, _ = adapter.format_message("<b>Bold</b>")
+        mdv2_text = adapter.format_message("<b>Bold</b>")
         assert mdv2_text != "<b>Bold</b>"
         assert "\\>" in mdv2_text
 
@@ -279,8 +279,9 @@ class TestEscaperAloneCannotFixTheDefect:
         """
         from plugins.platforms.telegram.telegram_markdown import to_markdown_v2
 
-        out = to_markdown_v2("5 < 10")
-        # '>' IS reserved and must be escaped; '<' is not reserved and must not.
+        out = to_markdown_v2("5 < 10 and 20 > 15")
+        # '>' IS a MarkdownV2 reserved character and must be escaped;
+        # '<' is NOT reserved and must be left alone.
         assert "\\>" in out
         assert "<" in out
         assert "\\<" not in out
