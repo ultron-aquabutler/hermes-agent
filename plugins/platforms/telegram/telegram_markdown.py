@@ -13,6 +13,18 @@ from gateway.platforms.helpers import convert_table_to_bullets as _wrap_markdown
 _EXPANDABLE_QUOTE = "\x00EQ\x00"
 
 # Every char MarkdownV2 requires backslash-escaped outside code spans/fences.
+#
+# NOTE: '<' is deliberately ABSENT and must not be added. Telegram's MarkdownV2
+# reserved set contains '>' but NOT '<', so escaping '<' would be wrong on its
+# own terms AND would not fix the defect below: the escaper escapes the '>' of
+# a hand-written '<b>' while leaving the '<' alone, so '<b>Bold</b>' becomes
+# '<b\>Bold</b\>' -- which Telegram accepts with HTTP 200 (not a parse error)
+# and renders as PLAIN TEXT with the tags visible.
+#
+# The fix is the send-mode decision, not this regex: format_for_send() /
+# detect_parse_mode() route a reply containing real HTML tags to ParseMode.HTML
+# instead. See "Send-mode detection" below. Adding '<' here would only produce
+# '<\>Bold<\/\>' -- still literal tags in the chat.
 _MDV2_ESCAPE_RE = re.compile(r'([_*\[\]()~`>#\+\-=|{}.!\\])')
 _EMPHASIS_MARK = {"bold": "*", "italic": "_"}
 

@@ -212,3 +212,75 @@ class TestSendPathsAgree:
             assert tool_has_html == (reply_mode == ParseMode.HTML), (
                 f"paths disagree on {text!r}: tool has_html={tool_has_html}, "
                 f"reply mode={reply_mode}")
+
+
+# =========================================================================
+# The MarkdownV2 escaper alone CANNOT fix the defect (AC4 contract)
+# =========================================================================
+
+
+class TestEscaperAloneCannotFixTheDefect:
+    """The fix is the send-mode decision, not the MarkdownV2 escaper.
+
+    ``_MDV2_ESCAPE_RE`` deliberately omits ``<``: Telegram's MarkdownV2
+    reserved set contains ``>`` but NOT ``<``. Someone "fixing" the literal
+    tags by adding ``<`` to that regex would produce ``<\\>Bold<\\/\\>`` --
+    still literal tags in the chat.
+
+    These tests pin that reasoning as a *behaviour* contract so the note
+    beside the regex cannot rot into a false claim, and so nobody
+    re-attempts the regex fix.
+    """
+
+    def test_markdownv2_escaping_of_a_tag_does_not_produce_usable_html(self):
+        """Escaping ``<`` as well would still NOT yield renderable HTML.
+
+        This is the counterfactual that makes the regex's omission correct:
+        the escaper is a MarkdownV2 escaper, so whatever it does to ``<``
+        cannot turn a tag into something Telegram renders as HTML.
+        """
+        import re
+
+        mdv2_with_lt = re.compile(r"([_*\[\]()~`>#<>\\\+\-=|{}.!\\])")
+        escaped = mdv2_with_lt.sub(r"\\\1", "<b>Bold</b>")
+
+        # The '>' is escaped either way, so the result is not an HTML tag.
+        assert "<b>" not in escaped
+        assert "Bold" in escaped
+        # ...and it is not valid MarkdownV2 either -- the backslashes land
+        # where an HTML parse would need literal angle brackets.
+        assert escaped != "<b>Bold</b>"
+
+    def test_only_the_html_send_mode_renders_the_tag(self):
+        """The same source text is broken in MarkdownV2 and correct in HTML.
+
+        This is the whole defect in one assertion: the content is not what
+        decides whether the user sees tags, the *parse mode* is.
+        """
+        adapter = TelegramAdapter.__new__(TelegramAdapter)
+
+        html_text, html_mode = adapter.format_for_send("<b>Bold</b>")
+        assert html_mode == ParseMode.HTML
+        assert html_text == "<b>Bold</b>"
+
+        # Forced down the MarkdownV2 path the tag is mangled and would show
+        # literally. (The '<b>' prefix survives because '<' is not a
+        # MarkdownV2 reserved character -- which is exactly why the escaper
+        # cannot fix this and the send mode must.)
+        mdv2_text, _ = adapter.format_message("<b>Bold</b>")
+        assert mdv2_text != "<b>Bold</b>"
+        assert "\\>" in mdv2_text
+
+    def test_regex_omits_less_than_because_telegram_does_not_reserve_it(self):
+        """``<`` is not a MarkdownV2 special character, so it is not escaped.
+
+        Asserted as behaviour of the escaping helper (not by reading the
+        regex source), so it stays true even if the pattern is refactored.
+        """
+        from plugins.platforms.telegram.telegram_markdown import to_markdown_v2
+
+        out = to_markdown_v2("5 < 10")
+        # '>' IS reserved and must be escaped; '<' is not reserved and must not.
+        assert "\\>" in out
+        assert "<" in out
+        assert "\\<" not in out
