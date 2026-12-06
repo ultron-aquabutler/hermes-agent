@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Tuple
 from urllib.parse import urlparse
 
-from hermes_constants import OPENROUTER_BASE_URL, hermes_home_key, secure_parent_dir
+from hermes_constants import OPENROUTER_BASE_URL, get_hermes_home, hermes_home_key, secure_parent_dir
 from agent.credential_persistence import sanitize_borrowed_credential_payload
 from utils import atomic_json_write, env_float, file_cache_version, is_truthy_value
 from hermes_cli.auth_zai_kimi import (
@@ -103,6 +103,10 @@ from hermes_cli.auth_constants import (
     ACTUAL_LOCAL_NOAUTH_PLACEHOLDER, CODEX_RATE_LIMITED_CODE, AuthError, _nous_err, httpx)
 
 logger = logging.getLogger(__name__)
+
+_MISSING_KEY_SECRET_REFRESH_COOLDOWN_SECONDS = 30.0
+_MISSING_KEY_SECRET_REFRESH_LOCK = threading.Lock()
+_MISSING_KEY_SECRET_REFRESH_LAST_ATTEMPT: dict[tuple[str, str], float] = {}
 
 try:
     import fcntl
@@ -420,6 +424,41 @@ def _resolve_api_key_provider_secret(provider_id: str, pconfig: ProviderConfig) 
     except Exception:
         pass
     return "", ""
+
+
+def _maybe_refresh_secret_sources_for_missing_api_key(provider_id: str, pconfig: ProviderConfig) -> bool:
+    """Best-effort one-shot secret-source refresh when an API-key provider resolves empty.
+
+    External secret-source hydration is once-per-home by design; if the first fetch attempt failed
+    at startup, a long-lived process can stay keyless while an interactive shell later succeeds.
+    Retry the source pull on-demand for missing API-key providers, but throttle per
+    ``(home, provider)`` so a persistent outage cannot re-run the helper on every request.
+    """
+    candidates = [name for name in pconfig.api_key_env_vars if isinstance(name, str) and name.strip()]
+    model_key_env = _model_level_key_env(provider_id)
+    if model_key_env:
+        candidates.append(model_key_env)
+    if not candidates:
+        return False
+    try:
+        home = Path(get_hermes_home()).expanduser().resolve()
+    except Exception:
+        return False
+    throttle_key = (str(home), provider_id)
+    now = time.monotonic()
+    with _MISSING_KEY_SECRET_REFRESH_LOCK:
+        last = _MISSING_KEY_SECRET_REFRESH_LAST_ATTEMPT.get(throttle_key)
+        if last is not None and (now - last) < _MISSING_KEY_SECRET_REFRESH_COOLDOWN_SECONDS:
+            return False
+        _MISSING_KEY_SECRET_REFRESH_LAST_ATTEMPT[throttle_key] = now
+    try:
+        from hermes_cli.env_loader import hydrate_profile_secret_sources, reset_secret_source_cache
+
+        reset_secret_source_cache(home)
+        hydrated = hydrate_profile_secret_sources(home)
+    except Exception:
+        return False
+    return any(str(hydrated.get(name, "")).strip() for name in candidates)
 
 
 # ── Error formatting (AuthError itself lives in auth_constants) ─────────────────────────────────────
@@ -2223,6 +2262,8 @@ def resolve_api_key_provider_credentials(provider_id: str) -> dict[str, Any]:
             provider=provider_id, code="invalid_provider")
 
     api_key, key_source = _resolve_api_key_provider_secret(provider_id, pconfig)
+    if not api_key and _maybe_refresh_secret_sources_for_missing_api_key(provider_id, pconfig):
+        api_key, key_source = _resolve_api_key_provider_secret(provider_id, pconfig)
     # No-auth LM Studio: a placeholder so runtime / auxiliary_client see the local server as
     # configured. doctor still reports unconfigured because the status path uses the raw secret.
     if not api_key and provider_id == "lmstudio":
