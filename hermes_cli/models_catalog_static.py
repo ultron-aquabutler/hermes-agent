@@ -714,6 +714,9 @@ _OPENAI_ULTRAFAST_MODELS: frozenset[str] = frozenset({"gpt-6-astra", "gpt-6.1-so
 _MODELS_DEV_PREFERRED: frozenset[str] = frozenset({
     "opencode-go", "opencode-zen", "kilocode", "fireworks", "mistral", "togetherai", "cohere",
     "perplexity", "groq", "nvidia", "huggingface", "zai", "gemini", "google", "xai", "xai-oauth",
+    # MiniMax profile.fetch_models() is often empty against the Anthropic-compatible endpoint,
+    # so picker freshness should come from models.dev + curated merge instead of static-only.
+    "minimax", "minimax-cn", "minimax-oauth",
 })
 
 
