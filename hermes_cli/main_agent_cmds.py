@@ -63,6 +63,9 @@ def cmd_memory(args):
         _cmd_memory_off()
     elif sub == "reset":
         _cmd_memory_reset(args)
+    elif sub == "feedback":
+        from hermes_cli.memory_setup import memory_feedback_command
+        memory_feedback_command(args)
     else:
         from hermes_cli.memory_setup import memory_command
         memory_command(args)

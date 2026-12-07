@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import shlex
@@ -460,3 +461,42 @@ def memory_command(args) -> None:
             raise SystemExit(1) from exc
     else:
         cmd_status(args)
+
+
+def memory_feedback_command(args) -> None:
+    """Route ``hermes memory feedback confirm|correct``.
+
+    The Telegram adapter's ``memfb:`` callback handler shells out to these
+    verbs, so the button path and the CLI path run the SAME implementation
+    (``tools/memory_feedback.py``).
+    """
+    from tools.memory_feedback import FeedbackError, confirm_fact, correct_fact
+
+    verb = getattr(args, "memory_feedback_command", None)
+    if verb not in ("confirm", "correct"):
+        print("Usage: hermes memory feedback confirm|correct <target>:<idx> --agent <agent>",
+              file=sys.stderr)
+        raise SystemExit(2)
+
+    raw = str(getattr(args, "fact", "") or "")
+    if ":" not in raw:
+        print(f"Invalid fact reference {raw!r} — expected <target>:<idx> (e.g. memory:0).", file=sys.stderr)
+        raise SystemExit(2)
+    target, _, idx_text = raw.partition(":")
+    try:
+        idx = int(idx_text)
+    except ValueError:
+        print(f"Invalid fact index {idx_text!r} — expected an integer.", file=sys.stderr)
+        raise SystemExit(2)
+
+    agent = str(getattr(args, "agent", "") or "")
+    home = getattr(args, "hermes_home", None)
+    try:
+        if verb == "confirm":
+            result = confirm_fact(agent, target, idx, hermes_home=home)
+        else:
+            result = correct_fact(agent, target, idx, hermes_home=home)
+    except FeedbackError as exc:
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(1) from exc
+    print(json.dumps(result, indent=2))

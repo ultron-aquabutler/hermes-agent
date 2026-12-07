@@ -31,4 +31,23 @@ def build_memory_parser(subparsers, *, cmd_memory: Callable) -> None:
     _reset_parser.add_argument(
         "--target", choices=["all", "memory", "user"], default="all",
         help="Which store to reset: 'all' (default), 'memory', or 'user'")
+
+    # Feedback verbs — programmatic control over a fact in an agent's
+    # built-in memory store. The Telegram button path was removed on
+    # 2026-12-07 (Bryan's directive: automate the memory system, no
+    # user intervention), so these CLI verbs are now the only way to
+    # confirm/remove a fact by hand. They and the report both go through
+    # the SAME implementation (tools/memory_feedback.py), so there is
+    # still only one index space.
+    _feedback_parent = memory_sub.add_parser(
+        "feedback", help="Confirm or correct a fact in an agent's built-in memory store")
+    _feedback_sub = _feedback_parent.add_subparsers(dest="memory_feedback_command")
+    for _verb, _help in (("confirm", "Raise the weight of a fact"),
+                         ("correct", "Remove a fact from the store")):
+        _verb_parser = _feedback_sub.add_parser(_verb, help=_help)
+        _verb_parser.add_argument(
+            "fact", help="<target>:<idx>, e.g. memory:0 (target is 'memory' or 'user')")
+        _verb_parser.add_argument("--agent", required=True, help="Agent whose store holds the fact")
+        _verb_parser.add_argument("--hermes-home", default=None, help="Override HERMES_HOME")
+
     memory_parser.set_defaults(func=cmd_memory)
