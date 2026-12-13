@@ -10,6 +10,10 @@ resolves the tree it inspects, how the three guard modes differ, why `missing_re
 Written 2026-11-16 by @friday, alongside the fix for the strict-mode refusal
 (kanban `t_59318511`), on top of the original guard (`t_3d00480e` / commit `e55b7eaa23`).
 
+Updated 2026-12-13 by @ultron after a measured fleet-wide outage: the blast radius of
+a drift is **every** board, and repairing it needs **no** gateway restart. See
+Troubleshooting.
+
 ## Overview
 
 The guard lives in `hermes_cli/deploy_guard.py` and is called from
@@ -193,6 +197,102 @@ git -C /home/serveradmin/.hermes/hermes-agent status --short --branch
 - The tree is **detached** → someone checked out a specific SHA. Re-attach:
   `git -C /home/serveradmin/.hermes/hermes-agent checkout canonical-deploy-live`.
 
+### The blast radius is EVERY board, not one
+
+**This is the part that misleads you.** The guard runs per dispatch tick, and the
+gateway dispatches every board it knows about. One branch checkout in the deployed
+tree therefore kills dispatch **fleet-wide**, in one step — while the log lines look
+like a per-board fault.
+
+Measured 2026-12-13 (a worker checked out a feature branch in the deployed tree at
+22:07:50 and committed at 22:09:36):
+
+| Fact | Value |
+|---|---|
+| Boards stopped dispatching | **all 6** — `aquabutler`, `curator`, `default`, `homelab`, `librarian`, `mcp-infra` |
+| Tick failures | 10 per board per 10 minutes; **180** `DRIFT` lines |
+| Workers spawned after the drift | **0 on every board** |
+
+No card is lost — cards are simply never claimed, so the ready queues back up. The
+only per-board symptom is `tick failed on board X`, which reads like a single board
+is broken. Check **all** boards before concluding the fault is local.
+
+### Repairing drift does NOT require a gateway restart
+
+`check_deploy_state()` runs `git rev-parse` on **every call** — there is no
+import-time cache of the branch. The verdict flips as soon as the working tree's
+branch changes on disk.
+
+So the drift is a **disk-level** problem with a disk-level fix. A gateway restart is
+neither necessary nor sufficient for it: restarting with the tree on the wrong branch
+comes back up and fails every tick again. (Changing the systemd drop-in does not
+restart anything either — see Operation. A restart needs Bryan's explicit
+per-message authorization; **do not restart the gateway to fix drift.**)
+
+### Repairing drift safely with a dirty tree and a live worker
+
+The deployed tree usually has uncommitted modifications, and a worker may be running
+tests in it at the time. A naive `git checkout canonical-deploy-live` can refuse, or
+disturb that work. Fast-forward the branch ref **first**, so both branches point at
+the *same commit* and the checkout becomes a no-op for file content:
+
+```bash
+cd /home/serveradmin/.hermes/hermes-agent
+# 1. confirm FF is possible (canonical must be an ancestor of HEAD)
+git merge-base --is-ancestor canonical-deploy-live HEAD && echo FF-OK
+# 2. confirm canonical-deploy-live is NOT checked out in any worktree
+git worktree list --porcelain | grep -B2 canonical-deploy-live
+# 3. move the ref -- ref-only, touches NO working-tree file
+git branch -f canonical-deploy-live <HEAD sha>
+# 4. SAFETY GATE: prove the checkout is content-neutral BEFORE doing it
+git diff --name-only HEAD canonical-deploy-live | wc -l    # must be 0
+# 5. now switch branches -- zero file bytes change
+git checkout canonical-deploy-live
+```
+
+Step 4 is the gate: a count of 0 means `HEAD` and `canonical-deploy-live` are the same
+commit, so step 5 cannot alter file content and cannot disturb a concurrent worker or
+the dirty tree. Confirm it with fingerprints taken before and after:
+
+```bash
+git status --porcelain | sha256sum
+git diff 2>/dev/null | sha256sum
+```
+
+Both were byte-identical across a real repair (2026-12-13: `1f0bfdcde396289c` and
+`fd0592835d51e199`, with 33 modified + 10 untracked files preserved and a sibling
+worker's in-flight `pytest` undisturbed).
+
+### Verifying the repair — prove the guard flipped, don't infer it
+
+"No errors" is ambiguous: a dead dispatcher logs nothing, so silence is not proof of
+health. Prove the guard changed its verdict:
+
+```bash
+grep -a 'deploy-guard' ~/.hermes/logs/agent.log | tail -3
+# -> [deploy-guard] OK: HEAD=<sha> on branch canonical-deploy-live
+
+journalctl --user -u hermes-gateway --since "<repair time>" --no-pager \
+  | grep -cE 'tick failed on board'    # 0
+journalctl --user -u hermes-gateway --since "<repair time>" --no-pager \
+  | grep -c 'DRIFT'                    # 0
+```
+
+Before the repair: one `tick failed on board X` per board **per minute**, forever.
+After: zero, and every board recovers on the next tick.
+
+**A board that is still not spawning is not automatically a second fault.** Check the
+card's assignee first: cards assigned to `bryan`, or with a NULL assignee, are
+human-owned and are never agent-dispatched, so they legitimately never spawn.
+
+### Preventing a recurrence
+
+Any worker that checks out a branch **in the deployed tree** trips this fleet-wide.
+Work in a dedicated git worktree instead — the repo already uses
+`.worktrees/t_<task-id>` for exactly this — then merge into `canonical-deploy-live`
+afterwards. See `[[Services/hermes-agent-partial-clone-pack-hygiene]]` for the
+worktree layout.
+
 ### `missing_repo` under strict — the profile-scoped dispatch refusal (fixed in `t_59318511`)
 
 **Symptom (pre-fix).** `hermes kanban --board curator dispatch` returned **rc=1** with a
@@ -272,3 +372,9 @@ refuse the tick. Common in slim container images; install `git` or point `PATH` 
 - [[Homelab/50-Agent-Memory/Friday/index|Friday — Memory Index]] — Friday's durable lessons.
 - Kanban `t_59318511` — the fix card for the strict-mode refusal;
   `t_3d00480e` — the card that introduced strict mode.
+- `t_aece54b2` — the gateway-restart authorization card whose preflight uncovered
+  the fleet-wide blast radius; the repair itself was disk-level and needed no restart.
+- `t_53d7b5d8` — the sibling card whose branch checkout in the deployed tree caused
+  the 2026-12-13 outage.
+- `Homelab/50-Agent-Memory/Ultron/2026-12-13-deploy-branch-drift-fleet-wide-dispatch-outage`
+  — the incident write-up (vault).
