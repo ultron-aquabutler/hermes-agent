@@ -101,21 +101,28 @@ class TestPathResolution:
 
 
     def test_env_var_db_override_still_wins(self, fresh_home, tmp_path, monkeypatch):
-        """``HERMES_KANBAN_DB`` pins the file regardless of ``board=`` arg for every
-        execution the dispatcher fences (the 5ec6baa multi-boards isolation: workers
-        physically cannot see other boards): its dispatched workers (``HERMES_KANBAN_TASK``)
-        and delegated children / descendants (``HERMES_DELEGATED_CHILD_CONTEXT``). An
-        explicit board that outranked the pin would also escape
-        ``kanban_path_is_fenced``, which checks the pinned path / fenced root. Outside
-        those fences an explicit board is the caller's own intent and wins (see
-        ``test_explicit_board_trumps_env_var_db_override`` below)."""
+        """``HERMES_KANBAN_DB`` pins the DEFAULT board — the one used when no
+        ``board=`` argument is given — for every execution the dispatcher fences
+        (the 5ec6baa multi-boards isolation: workers physically cannot see other
+        boards): its dispatched workers (``HERMES_KANBAN_TASK``) and delegated
+        children / descendants (``HERMES_DELEGATED_CHILD_CONTEXT``).
+
+        A dispatched worker's EXPLICIT ``board=`` is its own intent and wins
+        (t_53d7b5d8) — see ``test_explicit_board_trumps_env_var_db_override``
+        below. A delegated child / descendant keeps the pinned path for an
+        explicit board too: their writes are denied outright by
+        ``kanban_path_is_fenced``, so an explicit board must never route them
+        onto a board they may not touch."""
         forced = tmp_path / "custom.db"
         monkeypatch.setenv("HERMES_KANBAN_DB", str(forced))
         assert kb.kanban_db_path() == forced
         assert kb.kanban_db_path(board=None) == forced
-        # Dispatched worker identity: the pin still fences explicit board intent.
+        # Dispatched worker identity: the pin still governs the DEFAULT board.
         monkeypatch.setenv("HERMES_KANBAN_TASK", "t_fence_probe")
-        assert kb.kanban_db_path(board="ignored") == forced
+        assert kb.kanban_db_path() == forced
+        assert kb.kanban_db_path(board=None) == forced
+        # ...but an explicit board is the worker's own intent and is honoured.
+        assert kb.kanban_db_path(board="ignored") != forced
         # Delegated children / spawned descendants are fenced the same way.
         from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER
         monkeypatch.setenv(DELEGATED_CHILD_ENV_MARKER, "1")
@@ -136,8 +143,10 @@ class TestPathResolution:
         board's own path even when ``HERMES_KANBAN_DB`` pins a different file: this is
         what makes cross-board ``kanban_create(board=...)`` / ``kanban_show(board=...)``
         work from a user-facing session instead of silently landing on the pinned board
-        (t_3f1c63a5). Fenced callers (dispatched workers, delegated children) keep the
-        pinned path — see ``test_env_var_db_override_still_wins`` above."""
+        (t_3f1c63a5). This also holds for a DISPATCHED WORKER since t_53d7b5d8 — its
+        explicit board is its own intent, while its DEFAULT board stays pinned.
+        Delegated children / descendants keep the pinned path — see
+        ``test_env_var_db_override_still_wins`` above."""
         forced = tmp_path / "custom.db"
         monkeypatch.setenv("HERMES_KANBAN_DB", str(forced))
         p = kb.kanban_db_path(board="atm10-server")
