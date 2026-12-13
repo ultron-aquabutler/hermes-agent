@@ -581,14 +581,15 @@ def _explicit_board_intent_pinned() -> bool:
     """Whether an explicit ``board=`` (or scoped ``--board``) must still resolve
     through the ``HERMES_KANBAN_DB``-style env pins instead of its own board dir.
 
-    True for machine flows wrapped in :func:`pin_first_board_resolution` and
-    for every execution the dispatcher fences: its own workers (they carry
-    ``HERMES_KANBAN_TASK``) and delegated children / descendants (the
-    ``HERMES_DELEGATED_CHILD_CONTEXT`` marker). The pins ARE the "workers
-    physically cannot see other boards" isolation (5ec6baa), and
-    ``agent.delegation_context.kanban_path_is_fenced`` checks the pinned path /
-    fenced root — an explicit board that resolved elsewhere would also escape
-    that fence."""
+    True for machine flows wrapped in :func:`pin_first_board_resolution`: the
+    gateway notifier, watcher and dispatcher ticks enumerate board slugs, and
+    an enumerated slug is an iteration variable, not caller intent.
+
+    Otherwise the answer comes from
+    :func:`agent.delegation_context.explicit_board_intent_is_pinned`:
+    delegated children and their descendants stay pinned to their own board,
+    while a dispatched worker's explicit board is honoured (t_53d7b5d8).
+    """
     if _PIN_FIRST_BOARD_RESOLUTION.get():
         return True
     from agent.delegation_context import explicit_board_intent_is_pinned
@@ -600,13 +601,14 @@ def _board_path(
 ) -> Path:
     """Shared resolver. An explicit ``board=`` argument — or the scoped
     ``--board`` context (:func:`scoped_current_board`) — outranks the ``env_var``
-    pin ONLY where no fence applies (see :func:`_explicit_board_intent_pinned`):
+    pin unless the caller is fenced (see :func:`_explicit_board_intent_pinned`):
     user-facing cross-board intent (CLI ``--board``, a model tool's ``board=``)
-    is honored, but machine flows that enumerate boards (gateway notifier /
-    watcher / dispatcher ticks) and dispatched or delegated workers keep
-    resolving through the pin. Without explicit intent the ``env_var`` override
-    pins the file, else legacy ``<root>/<default_parts>`` for the ``default``
-    board, else ``board_dir(slug)/leaf``."""
+    is honored for a dispatched worker, while machine flows that enumerate
+    boards (gateway notifier / watcher / dispatcher ticks) and delegated
+    children / descendants keep resolving through the pin. Without explicit
+    intent the ``env_var`` override pins the file, else legacy
+    ``<root>/<default_parts>`` for the ``default`` board, else
+    ``board_dir(slug)/leaf``."""
     pin = os.environ.get(env_var, "").strip() if env_var else ""
     slug = _explicit_board_slug(board)
     if pin and (slug is None or _explicit_board_intent_pinned()):

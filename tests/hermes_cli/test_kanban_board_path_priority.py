@@ -180,28 +180,38 @@ def test_cli_board_flag_trumps_worker_env_pin_end_to_end(monkeypatch, tmp_path):
 # Fenced callers keep the pinned path (side-effect screen on PR#131913).
 #
 # The env pins are the dispatcher's worker isolation (5ec6baa: "workers
-# physically cannot see other boards"), and kanban_path_is_fenced checks the
-# PINNED path / fenced root. Explicit board intent therefore only outranks the
-# pin where no fence applies: a dispatched worker (HERMES_KANBAN_TASK) or a
-# delegated child / descendant (HERMES_DELEGATED_CHILD_CONTEXT) passing
-# board=<other> must still resolve through the pin, or it would both see and
-# write a board outside the dispatcher's fence. Machine flows that enumerate
-# boards (gateway notifier / watcher / dispatcher ticks) are fenced the same
-# way via kanban_db.pin_first_board_resolution() — the enumerated slug is not
+# physically cannot see other boards"). Explicit board intent outranks the
+# pin only where no fence applies. A DELEGATED CHILD / descendant
+# (HERMES_DELEGATED_CHILD_CONTEXT) passing board=<other> must still resolve
+# through the pin, so kanban_path_is_fenced still catches the resolved path
+# and its writes stay denied. Machine flows that enumerate boards (gateway
+# notifier / watcher / dispatcher ticks) are fenced the same way via
+# kanban_db.pin_first_board_resolution() — the enumerated slug is not
 # caller intent.
+#
+# A DISPATCHED WORKER (HERMES_KANBAN_TASK) is no longer in that set: its
+# default board is still the pinned one, but an explicit board= is its own
+# intent and must reach the board it names (t_53d7b5d8). Run-lifecycle
+# isolation is untouched — a worker may still only mutate its own
+# HERMES_KANBAN_TASK (tools/kanban_tools.py::_enforce_worker_task_ownership).
 # ---------------------------------------------------------------------------
 
-def test_dispatched_worker_board_arg_stays_pinned(monkeypatch, tmp_path):
+def test_dispatched_worker_board_arg_reaches_the_named_board(monkeypatch, tmp_path):
     """A dispatched worker (HERMES_KANBAN_TASK, the dispatcher's own injection)
-    cannot resolve its way to another board: each env pin wins over board= for
-    its own resolver."""
+    may name another board explicitly: board= wins over each env pin, so
+    kanban_show / kanban_comment reach the card on the board they name
+    (t_53d7b5d8). Its DEFAULT board is still the pinned one."""
     pinned = tmp_path / "worker-pinned.db"
     pinned_workspaces = tmp_path / "worker-pinned-workspaces"
     monkeypatch.setenv("HERMES_KANBAN_DB", str(pinned))
     monkeypatch.setenv("HERMES_KANBAN_WORKSPACES_ROOT", str(pinned_workspaces))
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_3f1c63a5")
-    assert kb.kanban_db_path(board="other-board") == pinned
-    assert kb.workspaces_root(board="other-board") == pinned_workspaces
+    assert kb.kanban_db_path(board="other-board") != pinned
+    assert "other-board" in str(kb.kanban_db_path(board="other-board"))
+    assert kb.workspaces_root(board="other-board") != pinned_workspaces
+    # No explicit board -> the env pin still wins (the worker's own board).
+    assert kb.kanban_db_path() == pinned
+    assert kb.workspaces_root() == pinned_workspaces
 
 
 def test_delegated_child_board_arg_stays_pinned(monkeypatch, tmp_path):

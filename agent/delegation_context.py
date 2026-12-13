@@ -78,19 +78,29 @@ def explicit_board_intent_is_pinned() -> bool:
     the dispatcher-injected env pins (``HERMES_KANBAN_DB`` & friends) rather than
     its own board directory.
 
-    True for in-process delegate children, descendants carrying
-    :data:`DELEGATED_CHILD_ENV_MARKER`, and dispatched workers
-    (``HERMES_KANBAN_TASK`` set). The pins are the "workers physically cannot
-    see other boards" isolation, and :func:`kanban_path_is_fenced` checks the
-    pinned path / fenced root — an explicit board that resolved elsewhere would
-    also escape that fence. Outside these fences an explicit board is the
-    caller's own intent and wins.
+    True for in-process delegate children and descendants carrying
+    :data:`DELEGATED_CHILD_ENV_MARKER`. Those are not run owners: they report
+    findings back to a parent, and their writes are denied outright by
+    :func:`kanban_path_is_fenced`, so an explicit board must never route them
+    onto a board they may not touch.
+
+    False for a dispatched worker (``HERMES_KANBAN_TASK`` set). Its *default*
+    board is still the pinned one — ``board=None`` keeps resolving through the
+    pin — but an explicit ``board=`` is the worker's own intent and must reach
+    the board it names. Pinning the explicit slug made ``board=`` a silent
+    no-op inside every worker: a cross-board read reported the card as
+    missing, and a cross-board ``kanban_create`` filed the card on the
+    worker's own board instead of the named one (t_53d7b5d8).
+
+    Run-lifecycle isolation is unchanged by this. A worker may still only
+    mutate its own ``HERMES_KANBAN_TASK`` (the tool layer's
+    ``_enforce_worker_task_ownership``), delegated children and descendants
+    stay write-denied, and machine flows that enumerate boards are fenced
+    separately by :func:`hermes_cli.kanban_db.pin_first_board_resolution`.
     """
     if _DELEGATED_CHILD_CONTEXT.get():
         return True
-    if os.environ.get(DELEGATED_CHILD_ENV_MARKER):
-        return True
-    return bool((os.environ.get("HERMES_KANBAN_TASK") or "").strip())
+    return bool(os.environ.get(DELEGATED_CHILD_ENV_MARKER))
 
 
 def owned_kanban_task() -> str:

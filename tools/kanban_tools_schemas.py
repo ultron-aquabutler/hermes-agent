@@ -16,9 +16,12 @@ _DESC_BOARD = (
     "Kanban board slug to target. When omitted, the call resolves the "
     "active board the usual way: HERMES_KANBAN_DB env → "
     "HERMES_KANBAN_BOARD env → the 'current' symlink under the kanban "
-    "home → 'default'. Pass an explicit slug only when the caller (e.g. "
-    "a Telegram routing layer) needs to override the env-pinned active "
-    "board for this one call."
+    "home → 'default'. Pass an explicit slug to address a board other "
+    "than the env-pinned one for this one call: a dispatched worker still "
+    "defaults to its own board, but an explicit slug is honored, so "
+    "kanban_show / kanban_comment reach the card on the board you name. "
+    "delegate_task children and their descendants stay pinned to their own "
+    "board and cannot address another one."
 )
 
 
