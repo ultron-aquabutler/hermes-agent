@@ -225,23 +225,36 @@ class _KanbanDispatcher:
         review dispatch is on (same gate as the dispatcher): a task waiting
         for a human reviewer is idle, not stuck.
         """
+        return bool(self.ready_boards())
+
+    def ready_boards(self) -> list[str]:
+        """Slugs of boards that have spawnable ready (or review) work pending.
+
+        The health warning used to be fleet-global: it said "ready queue
+        non-empty" without saying WHICH board, so a reader had to infer the
+        board from a multi-board log stream where another board's spawns
+        appear in the same window — which is how a capped homelab board was
+        misdiagnosed as a broken dispatcher (#t_076e0b7e). Naming the boards
+        makes the alarm actionable.
+        """
         kbd = _kbd()
         _review_probe = kbd.review_dispatch_enabled()
         from hermes_cli import kanban_db as _kb
+        slugs: list[str] = []
         with _kb.pin_first_board_resolution():
             for slug in self._board_slugs():
                 conn = None
                 try:
                     conn = _kbc().connect(board=slug)
                     if kbd.has_spawnable_ready(conn) or (_review_probe and kbd.has_spawnable_review(conn)):
-                        return True
+                        slugs.append(slug)
                 except Exception:
                     continue
                 finally:
                     if conn is not None:
                         with contextlib.suppress(Exception):
                             conn.close()
-        return False
+        return slugs
 
     def auto_decompose_tick(self, auto_decompose_per_tick: int) -> int:
         """Auto-decompose up to N triage tasks across all boards into ready workgraphs.

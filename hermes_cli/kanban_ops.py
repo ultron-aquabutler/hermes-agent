@@ -215,7 +215,11 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
 
     def _on_tick(res):
         ready_pending = bool(res.skipped_unassigned) or _ready_queue_nonempty()
-        if ready_pending and not res.spawned:
+        # A board at its concurrency cap holds its ready work back BY DESIGN.
+        # Counting that as a bad tick raised a "dispatcher stuck" alarm whose
+        # advice (check profile health, venv, PATH, credentials) cannot help,
+        # because nothing was broken (#t_076e0b7e).
+        if ready_pending and not res.spawned and not kbd.cap_only_suppression([res]):
             health_state["bad_ticks"] += 1
         else:
             health_state["bad_ticks"] = 0

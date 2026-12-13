@@ -281,6 +281,15 @@ class DispatchResult:
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
+    concurrency_capped: Optional[str] = None
+    """Which concurrency cap held this tick back, if any: ``"max_spawn"`` (the
+    board already had ``kanban.max_spawn`` workers running), ``"max_in_progress"``
+    (the host-wide worker cap is reached), or ``None`` for no cap. A tick held
+    this way spawned nothing BY DESIGN — it returned before the ready lane was
+    even enumerated, so no ready row was examined and no per-row event (e.g.
+    ``skipped_nonspawnable``) was written. A board in this state is at its
+    concurrency limit, not broken; telemetry must be able to say so instead of
+    reporting a zero-spawn tick as a stuck dispatcher (#t_076e0b7e)."""
 
 
 def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
@@ -309,12 +318,52 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
             counts["quota_parked"] = counts.get("quota_parked", 0) + len(res.quota_parked)
         if res.skipped_locked:
             counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
+        cap = getattr(res, "concurrency_capped", None)
+        if cap:
+            # A board at its concurrency cap produced a zero-spawn tick BY
+            # DESIGN. Without this the health telemetry reports it as a stuck
+            # dispatcher and tells the operator to check profile health, venv
+            # and credentials — advice that is wrong for a capped board and
+            # sends triage after the wrong cause (#t_076e0b7e). Keyed by the
+            # cap that fired so the summary names WHICH limit was reached.
+            counts[cap] = counts.get(cap, 0) + 1
         if res.memory_pressure:
             pressure = res.memory_pressure
     parts = [f"{k}={v}" for k, v in sorted(counts.items())]
     if pressure:
         parts.append(f"memory_pressure={pressure}")
     return ", ".join(parts)
+
+
+def cap_only_suppression(results: Iterable[Optional[DispatchResult]]) -> bool:
+    """True when the ONLY reason these ticks held work back was a concurrency cap.
+
+    A board at its ``max_spawn`` (per-board) or ``max_in_progress`` (host-wide)
+    limit is applying the back-pressure the operator configured — it is NOT
+    stuck, and the dispatcher did exactly what it was told to do. Counting such
+    a tick as a "bad tick" raises a stuck-dispatcher alarm whose remediation
+    advice (check profile health, venv, PATH, credentials) cannot possibly
+    help, and buries the real signal (#t_076e0b7e).
+
+    Returns False when nothing was held back at all, and False when any tick
+    was held back for a reason that IS actionable (a respawn guard, a rate
+    limit, a quota wall, a lost dispatch lock, memory pressure) — those must
+    keep alarming.
+    """
+    saw_cap = False
+    for res in results:
+        if res is None:
+            continue
+        if getattr(res, "concurrency_capped", None):
+            saw_cap = True
+            continue
+        if res.respawn_guarded or res.rate_limited or res.quota_parked:
+            return False
+        if res.skipped_locked:
+            return False
+        if res.memory_pressure:
+            return False
+    return saw_cap
 
 
 # Bounded registry of recently-reaped worker exits, filled by the reap loop in
@@ -3704,12 +3753,18 @@ def _tick_spawn_budget(
     # Both ready and review loops consume from the same budget.
     if max_spawn is not None:
         if running_count >= max_spawn:
+            # The board is AT its per-board concurrency cap. This is correct
+            # back-pressure, not a broken dispatcher — but a zero-spawn tick
+            # here is indistinguishable from a stuck one unless the reason is
+            # recorded, so record it (#t_076e0b7e).
+            result.concurrency_capped = "max_spawn"
             return False, None
         spawn_budget = max_spawn - running_count
 
     if max_in_progress is not None:
         total_running = running_count + count_running_tasks_other_boards(board)
         if total_running >= max_in_progress:
+            result.concurrency_capped = "max_in_progress"
             return False, None
         remaining = max_in_progress - total_running
         if spawn_budget is None or spawn_budget > remaining:

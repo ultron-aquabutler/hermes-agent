@@ -480,14 +480,22 @@ class GatewayKanbanWatchersMixin:
         bad_ticks = 0
         last_warn_at = 0
         results: Optional[list] = None
+        ready_boards: list[str] = []
         dispatcher = _KanbanDispatcher(_kb, settings)
 
         logger.info("kanban dispatcher: embedded in gateway (interval=%.1fs)", interval)
         while self._running:
+            # Imported once per tick so an import failure skips the tick
+            # instead of leaving _kbd unbound for the rest of the loop.
+            try:
+                from hermes_cli import kanban_db_dispatch as _kbd
+            except Exception:
+                logger.exception("kanban dispatcher: kanban_db_dispatch import failed")
+                await self._sleep_between_ticks(interval)
+                continue
             try:
                 # Reap zombies before per-board work so a board DB failure
                 # cannot block cleanup of unrelated workers.
-                from hermes_cli import kanban_db_dispatch as _kbd
                 pids = await _to_thread_process_service(_kbd.reap_worker_zombies)
                 if pids:
                     logger.info("kanban dispatcher: reaped %d zombie worker(s), pids=%s", len(pids), pids)
@@ -508,17 +516,37 @@ class GatewayKanbanWatchersMixin:
                         await _to_thread_process_service(dispatcher.auto_decompose_tick, _ad_per_tick)
                     results = await _to_thread_process_service(dispatcher.tick_once)
                     any_spawned = _log_spawn_results(results)
-                    ready_pending = await _to_thread_process_service(dispatcher.ready_nonempty)
-                    bad_ticks = bad_ticks + 1 if ready_pending and not any_spawned else 0
+                    ready_boards = await _to_thread_process_service(dispatcher.ready_boards)
+                    ready_pending = bool(ready_boards)
+                    # A board at its concurrency cap (max_spawn / max_in_progress)
+                    # holds its ready work back BY DESIGN. Counting that as a
+                    # bad tick raised a "dispatcher stuck" alarm whose advice
+                    # (check profile health, venv, PATH, credentials) cannot
+                    # help, because nothing was broken (#t_076e0b7e). Only
+                    # count a tick as bad when the hold-back had an
+                    # actionable cause.
+                    if ready_pending and not any_spawned and not _kbd.cap_only_suppression(
+                        res for _slug, res in (results or [])
+                    ):
+                        bad_ticks = bad_ticks + 1
+                    else:
+                        bad_ticks = 0
                 now = int(time.time())
                 if bad_ticks >= _HEALTH_WINDOW and now - last_warn_at >= 300:
                     held = _kbd.describe_suppression(res for _slug, res in (results or []))
+                    # Name the boards that have pending work, so "stuck" is
+                    # actionable: the reader knows WHICH board to look at
+                    # instead of inferring it from a multi-board log stream
+                    # where another board's spawns appear in the same window.
+                    boards = ", ".join(ready_boards) if ready_boards else "unknown"
                     logger.warning(
                         "kanban dispatcher stuck: ready queue non-empty for "
-                        "%d consecutive ticks but 0 workers spawned.%s Check "
-                        "profile health (venv, PATH, credentials) and "
-                        "`hermes kanban list --status ready`.",
-                        bad_ticks, f" Last tick held back: {held}." if held else "",
+                        "%d consecutive ticks but 0 workers spawned.%s Board(s) with "
+                        "pending work: %s. Check profile health (venv, PATH, "
+                        "credentials) and `hermes kanban list --status ready`.",
+                        bad_ticks,
+                        f" Last tick held back: {held}." if held else "",
+                        boards,
                     )
                     last_warn_at = now
             except asyncio.CancelledError:

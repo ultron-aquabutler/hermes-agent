@@ -14,6 +14,9 @@ never released.
 
 Written 2026-11-23 by @friday, for kanban `t_498b52ce`.
 
+Obsidian mirror: `Homelab/10-Services/Kanban/kanban-aux-fallback-and-auth-block-cooldown.md`
+— the vault copy is the canonical published page and carries the same content.
+
 ## Overview
 
 ### The incident
@@ -249,6 +252,66 @@ git log -1 --format='%h %s'
 systemctl --user show hermes-gateway.service -p ActiveState
 ```
 
+### The dispatcher is stuck and NO reason is logged — the board was at its cap
+
+A zero-spawn tick with an empty `Last tick held back:` clause means the
+dispatcher declined to spawn **by design**, not that a profile broke. The
+cause is a concurrency cap, and the board was already full:
+
+```
+kanban dispatcher stuck: ready queue non-empty for 6 consecutive ticks
+but 0 workers spawned. Last tick held back: max_spawn=1.
+Board(s) with pending work: homelab.
+```
+
+`max_spawn` is a **per-board** cap on *running* workers, not a per-tick
+budget: `_tick_spawn_budget` counts `status='running'` rows on that board
+and refuses the whole tick when the count has reached the cap. A board
+pinned at the cap spawns nothing while its ready queue stays full — that is
+correct back-pressure, and the ready queue being non-empty is the *expected*
+state, not a symptom.
+
+Confirm it in the board's own database before suspecting profile health:
+
+```bash
+cd /home/serveradmin/.hermes/kanban/boards/<board>
+sqlite3 kanban.db "SELECT id, assignee, datetime(started_at,'unixepoch')
+  FROM tasks WHERE status='running' ORDER BY started_at;"
+sqlite3 kanban.db "SELECT COUNT(*) FROM tasks WHERE status='ready';"
+```
+
+If the running count has reached `kanban.max_spawn`, the dispatcher is
+working as configured. The card that matters is the one that was claimed —
+check `task_runs` for it:
+
+```bash
+sqlite3 kanban.db "SELECT id, profile, status, outcome,
+  datetime(started_at,'unixepoch'), datetime(ended_at,'unixepoch')
+  FROM task_runs ORDER BY id DESC LIMIT 5;"
+```
+
+A further diagnostic tell: a capped tick returns **before** the ready lane
+is enumerated, so no per-row event is written. If the ready cards assigned
+to a non-profile carry no `skipped_nonspawnable` event for the stall
+window, the lane was never reached:
+
+```bash
+sqlite3 kanban.db "SELECT kind, COUNT(*), MIN(datetime(created_at,'unixepoch')),
+  MAX(datetime(created_at,'unixepoch')) FROM task_events
+  WHERE created_at BETWEEN <unix_start> AND <unix_end> GROUP BY kind;"
+```
+
+That is what distinguishes a capped board from a profile-health failure. A
+profile-health failure DOES enumerate the lane and records the per-row
+skip, because it has to examine each card to discover it cannot spawn it.
+
+To raise the ceiling, raise `kanban.max_spawn` in `~/.hermes/config.yaml`
+(the `kanban:` block). It is read once at gateway boot — **restart required**.
+Note that the host-wide `kanban.max_in_progress` is the derived memory-based
+ceiling across ALL boards, so raising one board's `max_spawn` can still be
+capped by the host ceiling. `describe_suppression` reports which limit
+actually fired (`max_spawn=N` vs `max_in_progress=N`).
+
 ### The auxiliary refused and the message mentions `fallback_providers`
 
 Read the message carefully — the wording is now diagnostic:
@@ -334,3 +397,4 @@ sqlite3 -header -column \
 | 2026-11-23 | The cooldown anchor moved from the run's `ended_at` to its `started_at` (with `ended_at` as the legacy fallback). `ended_at` can be arbitrarily old for a long or replayed run while the provider refusal it recorded is fresh, which silently expired the cooldown and let a brand-new auth failure re-probe immediately. | `t_498b52ce` |
 | 2026-12-06 | API-key provider resolution now performs a one-time on-demand secret-source refresh when the first key lookup is empty, then retries once before failing. Added per-(home, provider) cooldown (30s) for this refresh path to prevent helper thrash under persistent secret-source outages. This addresses intermittent MiniMax `No usable credentials found` fallbacks when long-lived processes miss initial secret hydration. | `t_b4a502e9` |
 | 2026-12-06 | MiniMax catalog freshness fix: added `minimax`, `minimax-cn`, and `minimax-oauth` to `_MODELS_DEV_PREFERRED` so picker catalogs merge models.dev entries instead of staying static-only when `fetch_models()` returns empty on the Anthropic-compatible endpoint. Default profile now surfaces the newer MiniMax lineup (for example `MiniMax-M4`, `MiniMax-M3.1-Flash`, and highspeed variants) instead of the legacy 5-row static set. | local patch (default-model-catalog) |
+| 2026-12-13 | A board held at its **concurrency cap** no longer reads as a stuck dispatcher. `_tick_spawn_budget` now records WHICH cap fired (`DispatchResult.concurrency_capped`: `max_spawn` or `max_in_progress`), `describe_suppression` names it in the held-back reason, and the gateway/CLI health check no longer counts a cap-only tick as a "bad tick" — so the "dispatcher stuck" alarm (and its advice to check profile health, venv, PATH and credentials) fires only for hold-backs that are actually actionable. The warning also names the board(s) with pending work instead of reporting a fleet-global "ready queue non-empty". Fixes the 2026-12-13 false alarm on `homelab` (card `t_076e0b7e`), where the board was correctly at `kanban.max_spawn: 3` with 3 workers running and the ready queue non-empty was the EXPECTED state, not a symptom. | `t_076e0b7e` |
