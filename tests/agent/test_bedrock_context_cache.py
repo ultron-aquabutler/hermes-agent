@@ -18,6 +18,7 @@ import hermes_yaml as yaml
 
 from agent import bedrock_adapter as ba
 from agent import model_metadata as mm
+from agent.compression_fleet_ceiling import FLEET_COMPRESSION_CEILING_TOKENS
 from agent.context_compressor import ContextCompressor
 
 
@@ -52,8 +53,14 @@ def test_bedrock_resolution_migrates_ambiguous_cache_and_preserves_probe(
     expected = probed if probed is not None else 500_000
     compressor = ContextCompressor(model, provider="bedrock", base_url=base_url, quiet_mode=True)
     assert compressor.context_length == expected
-    # Preserve the existing raise-only 75% floor for windows below 512K.
-    expected_threshold = int(expected * (0.75 if expected < 512_000 else 0.5))
+    # Preserve the existing raise-only 75% floor for windows below 512K, then apply the
+    # fleet compaction ceiling: the trigger is min(ratio trigger, ceiling). A 500K window
+    # would trigger at 375,000 and an 800K window at 400,000, but the ceiling holds both
+    # at 120,000. A 128K window (96,000) sits below the ceiling and is honoured exactly.
+    expected_threshold = min(
+        int(expected * (0.75 if expected < 512_000 else 0.5)),
+        FLEET_COMPRESSION_CEILING_TOKENS,
+    )
     assert compressor.threshold_tokens == expected_threshold
     assert mm.get_model_context_length(model, provider="bedrock", base_url=base_url) == expected
     probe.assert_called_once_with(model, "us-east-1")

@@ -19,7 +19,9 @@ turned out to be a **veto**, and it starved a live session of compaction for ove
 Written 2026-11-16, landed 2026-11-23 (Hermes commits `3a799be276` — the port —
 `0b668a5881` and `ffe089f6a7` — the threshold-cap test alignments —
 `23c7357482`, `b11bfe6b21` and `c24f5fca6a` — the docs — on `canonical-deploy-live`, kanban
-`t_4770e5b3`; originating card `t_6abebfd8`). Obsidian mirror:
+`t_4770e5b3`; originating card `t_6abebfd8`). Extended 2026-12-17 (kanban `t_6e17030d` — the
+bedrock context-cache suite aligned with the ceiling; the commit carrying this page records it).
+Obsidian mirror:
 `Homelab/10-Services/Services/hermes-compaction-fleet-ceiling.md` — the vault copy is the
 canonical published page and carries the same content.
 
@@ -214,8 +216,11 @@ So "I set `threshold_tokens` to 80,000 and compaction still fires late" is not a
 it to 300,000 and compaction fires at 300,000" **is** the bug the ceiling exists to prevent.
 
 Both ends of that contract are asserted in the suite: `tests/agent/test_compression_feasibility.py`
-covers the aux-window arm, `tests/agent/test_bedrock_adapter.py` the configured-cap arm, and
-`tests/agent/test_bedrock_card_windows.py` the card-window arm.
+covers the aux-window arm, `tests/agent/test_bedrock_adapter.py` the configured-cap arm,
+`tests/agent/test_bedrock_card_windows.py` the card-window arm, and
+`tests/agent/test_bedrock_context_cache.py` the probed-window arm (a Bedrock probe of 500K or
+800K installs 120,000 rather than the ratio trigger; a 128K probe sits below the ceiling and is
+honoured exactly).
 
 ### Verifying the guard
 
