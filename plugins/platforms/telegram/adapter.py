@@ -3810,10 +3810,17 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         await _await_with_thread_deadline(
             self._bot.edit_message_text(**kwargs), timeout=_TEXT_SEND_DEADLINE, label="telegram-send", dump_on_blocked_loop=False)
 
-    async def _edit_markdown_or_plain(self, chat_id: str, message_id: str, formatted: str, plain: str, warn_fmt: str) -> bool:
-        """MarkdownV2 edit, plain fallback on a parse error; True on a "not modified" no-op. Errors propagate."""
+    async def _edit_markdown_or_plain(
+        self, chat_id: str, message_id: str, formatted: str, plain: str, warn_fmt: str,
+        parse_mode: Any,
+    ) -> bool:
+        """Edit with the selected parse mode and a plain-text fallback.
+
+        ``parse_mode`` is the same whole-message decision used by ``send``;
+        HTML replies must not fall back to MarkdownV2 during stream finalization.
+        """
         try:
-            await self._edit_text(chat_id, message_id, formatted, ParseMode.MARKDOWN_V2)
+            await self._edit_text(chat_id, message_id, formatted, parse_mode)
         except Exception as fmt_err:
             if "not modified" in str(fmt_err).lower():
                 return True
@@ -3893,9 +3900,15 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 if _saturated_preview:
                     self._last_overflow_preview[_preview_key] = content
                 return SendResult(success=True, message_id=message_id)
+            formatted, edit_parse_mode = self.format_for_send(content)
+            plain = (
+                _strip_mdv2(content) if edit_parse_mode == "MarkdownV2"
+                else strip_html_tags(formatted)
+            ) if content else content
             await self._edit_markdown_or_plain(
-                chat_id, message_id, self.format_message(content), _strip_mdv2(content) if content else content,
-                "[%s] MarkdownV2 edit failed, falling back to plain text: %s")
+                chat_id, message_id, formatted, plain,
+                "[%s] Telegram edit failed, falling back to plain text: %s",
+                parse_mode=edit_parse_mode)
             return SendResult(success=True, message_id=message_id)
         except Exception as e:
             err_str = str(e).lower()
@@ -3969,16 +3982,21 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         """Send one continuation chunk (MarkdownV2 then plain on finalize; raw when streaming); drops the
         reply anchor once on 'reply message not found'. Returns the sent message or None."""
         base = {**self._link_preview_kwargs(), **self._notification_kwargs(metadata)}
+        formatted, cont_parse_mode = self.format_for_send(chunk)
         for use_markdown in (True, False) if finalize else (False,):
             try:
                 if use_markdown:
-                    text = _separate_chunk_indicator_from_fence(self.format_message(chunk))
+                    text = _separate_chunk_indicator_from_fence(formatted)
                 else:
-                    # Degrade to stripped text on finalize (raw ** / ``` would render literally); previews stay raw.
-                    text = _strip_mdv2(chunk) if finalize else chunk
+                    # Degrade to stripped text on finalize; previews stay raw.
+                    text = (
+                        _strip_mdv2(chunk) if cont_parse_mode == "MarkdownV2"
+                        else strip_html_tags(formatted)
+                    ) if finalize else chunk
                 msg = await _await_with_thread_deadline(
                     self._bot.send_message(
-                    chat_id=normalize_telegram_chat_id(chat_id), text=text, parse_mode=ParseMode.MARKDOWN_V2 if use_markdown else None,
+                    chat_id=normalize_telegram_chat_id(chat_id), text=text,
+                    parse_mode=cont_parse_mode if use_markdown else None,
                     reply_to_message_id=reply_to_id, **thread_kwargs, **base),
                     timeout=_TEXT_SEND_DEADLINE, label="telegram-send", dump_on_blocked_loop=False)
                 # The continuation LANDED as a new message: record which bot posted it.
@@ -3991,7 +4009,11 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                     try:
                         msg = await _await_with_thread_deadline(
                             self._bot.send_message(
-                            chat_id=normalize_telegram_chat_id(chat_id), text=_strip_mdv2(chunk) if finalize else chunk,
+                            chat_id=normalize_telegram_chat_id(chat_id),
+                            text=(
+                                _strip_mdv2(chunk) if cont_parse_mode == "MarkdownV2"
+                                else strip_html_tags(formatted)
+                            ) if finalize else chunk,
                             **retry_thread_kwargs, **base),
                             timeout=_TEXT_SEND_DEADLINE, label="telegram-send", dump_on_blocked_loop=False)
                         # The continuation LANDED as a new message: record which bot posted it.
@@ -4018,9 +4040,15 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         first_chunk = chunks[0]
         try:
             if finalize:
+                formatted, split_parse_mode = self.format_for_send(first_chunk)
+                plain = (
+                    _strip_mdv2(first_chunk) if split_parse_mode == "MarkdownV2"
+                    else strip_html_tags(formatted)
+                )
                 await self._edit_markdown_or_plain(
-                    chat_id, message_id, _separate_chunk_indicator_from_fence(self.format_message(first_chunk)), _strip_mdv2(first_chunk),
-                    "[%s] Overflow split: MarkdownV2 first-chunk edit failed, falling back to plain text: %s")
+                    chat_id, message_id, _separate_chunk_indicator_from_fence(formatted), plain,
+                    "[%s] Overflow split: Telegram edit failed, falling back to plain text: %s",
+                    parse_mode=split_parse_mode)
             else:
                 await self._edit_text(chat_id, message_id, first_chunk)
         except Exception as e:

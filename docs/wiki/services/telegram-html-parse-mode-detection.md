@@ -1,31 +1,26 @@
 # Telegram HTML vs MarkdownV2 Send-Mode Detection (t_313b915e / t_4b28dbb7)
 
-> Wiki page for the gateway Telegram reply-path send-mode detection.
+> Wiki page for Telegram HTML-vs-MarkdownV2 formatting across fresh sends,
+> streamed edits, overflow continuations and drafts.
 >
-> Status: **THE FUNCTIONAL FIX IS LIVE** in `canonical-deploy-live` (commit
-> `69d50c611a7`, an ancestor of live HEAD). The running gateway executes the
-> fixed code.
+> Status: the shared detector and **fresh-send** path are live in
+> `canonical-deploy-live` via commit `69d50c611a7`. A follow-up exposed that
+> the streaming-finalization paths still forced MarkdownV2; this branch routes
+> edits, overflow continuations and drafts through the same decision. That
+> follow-up is pending review/promotion, so do not claim those paths are live
+> until the deployment branch contains it.
 >
-> The original card `t_4b28dbb7` claimed the fix was absent from
-> `canonical-deploy-live`. **That claim was wrong.** PR #8's exact commit
-> (`e5df946e985a70989db7786960d11d55dd53b0f0`) and its merge (`9f2fd87d0c9`)
-> are indeed NOT in live ancestry — but equivalent, newer functionality landed
-> independently via commit `69d50c611a7` ("port the lost stash work onto
-> upstream"), using a different file layout (`plugins/platforms/telegram/telegram_markdown.py`
-> rather than PR #8's `plugins/platforms/telegram/telegram_format.py`).
+> PR #8's exact helper (`telegram_format.py`) is superseded by the live
+> `telegram_markdown.py` architecture. **Do not cherry-pick PR #8**: it would
+> reintroduce a duplicate helper and a second send-mode decision.
 >
-> **Do not cherry-pick PR #8.** It would re-introduce a parallel helper and a
-> second send-mode decision — exactly the drift this fix exists to prevent.
+> The `_MDV2_ESCAPE_RE` omission of `<` is intentional and documented beside
+> the regex. `<` is not a MarkdownV2 reserved character; the defect is missing
+> HTML detection at the send/edit boundary, not the escaper.
 >
-> What was still missing was acceptance criterion 4: the `_MDV2_ESCAPE_RE`
-> gap was explained ~370 lines away from the regex that omits `<`, so a reader
-> editing the regex saw an apparently-missing character with no pointer, and
-> the obvious "fix" (adding `<`) would not have worked. That is now documented
-> at the regex, with behaviour-contract tests.
->
-> Regression: `tests/gateway/test_telegram_html_send_format.py` -> **41 passed**
-> (38 pre-existing + 3 added for AC4). RED verified: breaking `has_html_tags()`
-> fails 17 tests including the new ones.
+> Regression: `tests/gateway/test_telegram_html_send_format.py` -> 43 passed
+> after this follow-up; the existing 41-test run passed before the streaming
+> edit/draft cases were added.
 
 ## Overview
 
@@ -106,25 +101,23 @@ to HTML mode and break it.
 
 ## Operation
 
-Nothing to operate. The behaviour is automatic on every gateway reply:
+The mode decision is applied to every legacy text delivery path before sending:
 
-- A reply containing real, well-formed HTML tags -> `ParseMode.HTML`. The
-  tags render as formatting and any prose `<` / `>` / `&` around them is
-  escaped safely (`<b>result</b> and a < b` -> `<b>result</b> and a &lt; b`).
-- Any other reply -> `ParseMode.MARKDOWN_V2`, unchanged from before.
+- **Fresh send / send overflow:** `TelegramAdapter._send_text_locked()` calls
+  `format_for_send()` once for the whole reply, then threads that mode through
+  chunks.
+- **Stream final edit:** `edit_message(finalize=True)` now uses the same
+  decision; HTML-mode fallback strips tags instead of applying MarkdownV2
+  escaping to HTML.
+- **Overflow split:** the first edited chunk and each continuation preserve
+  the same mode; a plain fallback strips HTML tags when needed.
+- **Draft stream:** `send_draft()` uses the same formatter and parse mode, so a
+  draft does not display raw tags or switch format unexpectedly.
 
-Both were verified against the **running gateway's own environment** (the
-`~/.hermes/installs/9fe26f155893f1b4/...` venv, which carries the real
-`telegram` SDK — the repo's `.venv` does NOT, which is why a naive
-`python -c` probe fails with `ParseMode` unbound):
-
-| Reply | Parse mode | Text sent |
-|---|---|---|
-| `<b>Mode A LDAP pilot</b> ...` | HTML | tags preserved, no `\>` escapes |
-| `<i>i</i> <code>c</code> <pre>p</pre>` | HTML | all supported tags |
-| `**bold** markdown reply` | MarkdownV2 | normal path unchanged |
-| `a < b is prose` | MarkdownV2 | not misdetected as HTML |
-| `<b>result</b> and a < b` | HTML | prose `<` -> `&lt;` |
+The focused tests verify parse mode and formatted text, including mixed prose
+such as `<b>result</b> and a < b`. No live Telegram message was sent during
+this follow-up. The historical fresh-send implementation is already live; the
+stream edit/draft correction remains pending review and promotion.
 
 ## Configuration
 

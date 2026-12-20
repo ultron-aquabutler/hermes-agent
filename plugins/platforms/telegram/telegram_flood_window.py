@@ -90,10 +90,11 @@ async def delete_message(adapter: Any, chat_id: str, message_id: str) -> bool:
 
 
 async def send_draft(adapter: Any, chat_id: str, draft_id: int, content: str, metadata: Optional[dict[str, Any]]) -> SendResult:
-    """``TelegramAdapter.send_draft`` body: rich draft, else MarkdownV2 then plain ``sendMessageDraft``."""
+    """``TelegramAdapter.send_draft`` body: rich draft, else shared HTML/MarkdownV2 mode then plain fallback."""
     from plugins.platforms.telegram.adapter import (
         _TEXT_SEND_DEADLINE, ParseMode, _await_with_thread_deadline, _redact_telegram_error_text, normalize_telegram_chat_id,
         utf16_len)
+    from plugins.platforms.telegram.telegram_markdown import strip_html_tags
     if not adapter._bot:
         return SendResult(success=False, error="not_connected")
     # A frame inside the chat's flood window is skipped (#107612): the next frame or the final send supersedes it.
@@ -114,13 +115,15 @@ async def send_draft(adapter: Any, chat_id: str, draft_id: int, content: str, me
     plain_rich_preview = bool(
         getattr(adapter, "_rich_messages_enabled", False) and not getattr(adapter, "_rich_drafts_enabled", False)
         and adapter._needs_rich_rendering(text))
+    formatted, draft_parse_mode = adapter.format_for_send(text)
+    draft_plain = strip_html_tags(formatted) if draft_parse_mode == "HTML" else text
     draft_thread_kwargs = adapter._thread_kwargs_for_draft(chat_id, metadata)
     for use_markdown in ((False,) if plain_rich_preview else (True, False)):
         kwargs: dict[str, Any] = {
             "chat_id": normalize_telegram_chat_id(chat_id), "draft_id": int(draft_id),
-            "text": adapter.format_message(text) if use_markdown else text}
+            "text": (formatted if use_markdown else draft_plain) if not plain_rich_preview else text}
         if use_markdown:
-            kwargs["parse_mode"] = ParseMode.MARKDOWN_V2
+            kwargs["parse_mode"] = draft_parse_mode
         kwargs.update(draft_thread_kwargs)
         try:
             if await _await_with_thread_deadline(
