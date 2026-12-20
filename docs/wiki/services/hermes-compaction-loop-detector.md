@@ -1,13 +1,17 @@
 # Hermes Compaction Loop Detector & Bounded Compaction Cadence
 
 The usage-independent loop detector and the minimum compaction interval are the
-two guards that stop a Hermes session from compacting forever. They exist because
-the original anti-thrash breaker could not fire on the providers we actually run
-MiniMax on.
+two guards that stop a Hermes session from compacting forever. The original
+anti-thrash breaker depended on provider-reported usage, so a transport that
+omitted usage could never deliver the verdict it needed to trip. MiniMax via
+`api_mode: anthropic_messages` reports usage normally; the usage-less guard is
+for transports that actually omit it.
+
+Obsidian mirror: `Homelab/10-Services/Services/hermes-compaction-loop-detector.md` — the canonical published page.
 
 Written 2026-11-17 by @friday, alongside the fix (Hermes commit `fde366b5df`,
 kanban `t_ca900eb9`). The canonical Obsidian page for the wider compaction
-picture is `Homelab/20-Infrastructure/Hermes/Hermes-Context-Compaction-and-Runaway-Session-Guards.md`;
+picture is [[Homelab/20-Infrastructure/Hermes/Hermes-Context-Compaction-and-Runaway-Session-Guards|Hermes Context Compaction & Runaway Session Guards]];
 this page covers the loop detector and the cadence guard specifically.
 
 ## Overview
@@ -444,7 +448,7 @@ substitute for session rotation.
 
 ## See Also
 
-- `Homelab/20-Infrastructure/Hermes/Hermes-Context-Compaction-and-Runaway-Session-Guards.md`
+- [[Homelab/20-Infrastructure/Hermes/Hermes-Context-Compaction-and-Runaway-Session-Guards|Hermes Context Compaction & Runaway Session Guards]]
   — the canonical Obsidian page for the wider compaction picture: trigger
   derivation, the fleet large-window ceiling, profile inheritance, and the
   routed-session runaway guard.
