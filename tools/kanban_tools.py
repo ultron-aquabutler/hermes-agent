@@ -275,9 +275,9 @@ def _worker_guard(tool_name: str, args: dict) -> str:
     stale worker could complete a card a live successor owns. This mirrors
     ``agent/kanban_stop.py``, which already treats an unbound run id as unknown
     and fails closed. CLI / human / orchestrator paths (no ``HERMES_KANBAN_TASK``)
-    legitimately pass ``expected_run_id=None`` and are unaffected. Non-lifecycle
-    worker tools (heartbeat / attach / attach_url) do not terminate a run and are
-    not gated here.
+    legitimately pass ``expected_run_id=None`` and are unaffected for those
+    lifecycle operations. Heartbeats independently require a run ID;
+    attachments do not terminate or heartbeat a run and are not gated here.
     """
     _reject_delegated_child_mutation(tool_name)
     tid = _require_task_id(args)
@@ -576,7 +576,8 @@ def heartbeat_current_worker_from_env() -> bool:
     try:
         from hermes_cli import kanban_db_dispatch as kbd
         with _board(None, quiet_close=True) as (kb, conn):
-            ops = ((kb.heartbeat_claim, {"claimer": os.environ.get("HERMES_KANBAN_CLAIM_LOCK")}),
+            ops = ((kb.heartbeat_claim, {"claimer": os.environ.get("HERMES_KANBAN_CLAIM_LOCK"),
+                                        "expected_run_id": _worker_run_id(tid)}),
                    (kbd.heartbeat_worker, {"note": None, "expected_run_id": _worker_run_id(tid)}))
             succeeded = True
             for fn, kwargs in ops:
@@ -935,13 +936,16 @@ def _handle_heartbeat(args: dict, **kw) -> str:
     Without the claim half, a worker blocked in one long tool call would still
     be reclaimed by ``release_stale_claims``."""
     tid = _worker_guard("kanban_heartbeat", args)
+    run_id = _worker_run_id(tid)
+    _check(run_id is not None, "heartbeat requires a pinned worker run ID")
     from hermes_cli import kanban_db_dispatch as kbd
     with _board(args.get("board")) as (kb, conn):
         # The dispatcher pins HERMES_KANBAN_CLAIM_LOCK at spawn; the default
         # claimer covers locally-driven workers that bypassed the dispatcher.
-        kb.heartbeat_claim(conn, tid, claimer=os.environ.get("HERMES_KANBAN_CLAIM_LOCK"))
+        kb.heartbeat_claim(conn, tid, claimer=os.environ.get("HERMES_KANBAN_CLAIM_LOCK"),
+                           expected_run_id=run_id)
         ok = kbd.heartbeat_worker(
-            conn, tid, note=args.get("note"), expected_run_id=_worker_run_id(tid))
+            conn, tid, note=args.get("note"), expected_run_id=run_id)
         _check(ok, f"could not heartbeat {tid} (unknown id or not running)")
         return _ok(task_id=tid)
 

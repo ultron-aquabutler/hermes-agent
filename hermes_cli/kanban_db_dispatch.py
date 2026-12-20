@@ -790,23 +790,22 @@ def heartbeat_worker(
 
     Liveness signal orthogonal to the PID check: a worker whose forked child
     (train loop, crawl) is stuck can still have a live Python process.
-    Returns False if the task is not running or its claim expired.
+    Run identity is required; an unbound worker cannot speak for its successor.
+    Returns False if the task is not running or the run no longer owns it.
     """
+    if expected_run_id is None:
+        return False
     now = int(time.time())
     with _kb.write_txn(conn):
-        sql = "UPDATE tasks SET last_heartbeat_at = ? WHERE id = ? AND status = 'running'"
-        params: tuple = (now, task_id)
-        if expected_run_id is not None:
-            sql += " AND current_run_id = ?"
-            params += (int(expected_run_id),)
-        cur = conn.execute(sql, params)
+        cur = conn.execute(
+            "UPDATE tasks SET last_heartbeat_at = ? WHERE id = ? AND status = 'running' "
+            "AND current_run_id = ? AND EXISTS (SELECT 1 FROM task_runs "
+            "WHERE id = ? AND task_id = ?)",
+            (now, task_id, int(expected_run_id), int(expected_run_id), task_id),
+        )
         if cur.rowcount != 1:
             return False
-        run_id = (
-            int(expected_run_id)
-            if expected_run_id is not None
-            else _kb._current_run_id(conn, task_id)
-        )
+        run_id = int(expected_run_id)
         if run_id is not None:
             conn.execute("UPDATE task_runs SET last_heartbeat_at = ? WHERE id = ?", (now, run_id))
         _kb._append_event(

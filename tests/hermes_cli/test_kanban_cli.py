@@ -24,6 +24,25 @@ def kanban_home(tmp_path, monkeypatch):
     return home
 
 
+def test_heartbeat_cli_requires_identity_and_rejects_stale(kanban_home, monkeypatch):
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_RUN_ID", raising=False)
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="manual heartbeat", assignee="alice")
+        assert kb.claim_task(conn, tid)
+        run = kb.latest_run(conn, tid)
+        assert run is not None
+        run_id = run.id
+    assert "requires a pinned worker run" in kc.run_slash(f"heartbeat {tid}")
+    assert "cannot heartbeat" in kc.run_slash(f"heartbeat {tid} --run-id {run_id + 1}")
+    assert "Heartbeat recorded" in kc.run_slash(f"heartbeat {tid} --run-id {run_id}")
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+    assert "worker cannot heartbeat a different run" in kc.run_slash(
+        f"heartbeat {tid} --run-id {run_id + 1}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Workspace flag parsing
 # ---------------------------------------------------------------------------

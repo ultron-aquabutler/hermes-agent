@@ -309,9 +309,16 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 
 def _cmd_heartbeat(args: argparse.Namespace) -> int:
+    worker_run_id = _worker_run_id_for(args.task_id)
+    requested_run_id = getattr(args, "run_id", None)
+    if os.environ.get("HERMES_KANBAN_TASK") and requested_run_id is not None and requested_run_id != worker_run_id:
+        return _err("worker cannot heartbeat a different run")
+    run_id = worker_run_id if os.environ.get("HERMES_KANBAN_TASK") else requested_run_id
+    if run_id is None:
+        return _err("heartbeat requires a pinned worker run or explicit --run-id")
     with kbc.connect_closing() as conn:
         ok = kbd.heartbeat_worker(conn, args.task_id, note=getattr(args, "note", None),
-                                 expected_run_id=_worker_run_id_for(args.task_id))
+                                 expected_run_id=run_id)
     return _ok_or_err(ok, f"cannot heartbeat {args.task_id} (not running?)",
                       f"Heartbeat recorded for {args.task_id}")
 

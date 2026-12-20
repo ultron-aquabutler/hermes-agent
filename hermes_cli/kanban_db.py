@@ -2590,15 +2590,18 @@ def goal_run_status(
 
 def heartbeat_claim(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
-    claimer: Optional[str] = None,
+    claimer: Optional[str] = None, expected_run_id: Optional[int] = None,
 ) -> bool:
     """Extend a running claim; True if we still own it."""
+    if expected_run_id is None:
+        return False
     expires = int(time.time()) + _resolve_claim_ttl_seconds(ttl_seconds)
     lock = claimer or _claimer_id()
     with write_txn(conn):
         cur = conn.execute(
             "UPDATE tasks SET claim_expires = ? "
-            "WHERE id = ? AND status = 'running' AND claim_lock = ?", (expires, task_id, lock),
+            "WHERE id = ? AND status = 'running' AND claim_lock = ? AND current_run_id = ?",
+            (expires, task_id, lock, int(expected_run_id)),
         )
         if cur.rowcount != 1:
             return False

@@ -980,7 +980,7 @@ hermes kanban reopen-review  <id>... [--reason "..."]                 # changes 
 hermes kanban tail <id>                                # follow a single task's event stream
 hermes kanban watch [--assignee P] [--tenant T]        # live stream ALL events to the terminal
         [--kinds completed,blocked,…] [--interval SECS]
-hermes kanban heartbeat <id> [--note "..."]            # worker liveness signal for long ops
+hermes kanban heartbeat <id> [--run-id N] [--note "..."] # worker liveness signal
 hermes kanban runs <id> [--json]                       # attempt history (one row per run)
 hermes kanban assignees [--json]                       # profiles on disk + per-assignee task counts
 hermes kanban dispatch [--dry-run] [--max N]           # one-shot pass
@@ -1001,6 +1001,11 @@ hermes kanban specify [<id> | --all] [--tenant T]      # flesh out a triage-colu
 hermes kanban gc [--event-retention-days N]            # workspaces + old events + old logs
         [--log-retention-days N]                       #   (negative N is rejected; 0 disables that sweep)
 ```
+
+Dispatcher-spawned workers use their pinned run ID automatically. Manual CLI
+heartbeats must specify `--run-id` from `hermes kanban runs <id>`; an omitted,
+invalid, or superseded run ID is rejected. This prevents a stale worker from
+recording a heartbeat against a later attempt.
 
 All commands are also available as a slash command in the interactive CLI and in the messaging gateway (see [`/kanban` slash command](#kanban-slash-command) below).
 
