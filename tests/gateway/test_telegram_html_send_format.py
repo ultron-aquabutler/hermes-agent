@@ -49,6 +49,87 @@ def adapter():
 
 
 class TestGatewayReplyHtmlDetection:
+    @pytest.mark.asyncio
+    async def test_final_stream_edit_uses_shared_html_mode(self, adapter, monkeypatch):
+        """The streamed-reply final edit must share the send path's HTML decision."""
+        adapter._bot = object()
+        adapter.MAX_MESSAGE_LENGTH = 4096
+        adapter._last_overflow_preview = {}
+        monkeypatch.setattr(adapter, "_chat_outbound_slot_remaining", lambda _chat_id: 0)
+        monkeypatch.setattr(adapter, "_hold_chat_outbound_slot", lambda _chat_id: None)
+        monkeypatch.setattr(adapter, "_rich_eligible", lambda _content: False)
+        captured = {}
+
+        async def capture_edit(chat_id, message_id, formatted, plain, warn_fmt, parse_mode):
+            captured.update(formatted=formatted, plain=plain, parse_mode=parse_mode)
+            return False
+
+        monkeypatch.setattr(adapter, "_edit_markdown_or_plain", capture_edit)
+        result = await adapter.edit_message("123", "456", "<b>Bold</b>", finalize=True)
+
+        assert result.success
+        assert captured["parse_mode"] == ParseMode.HTML
+        assert captured["formatted"] == "<b>Bold</b>"
+        assert "<b\\>" not in captured["formatted"]
+        assert captured["plain"] == "Bold"
+
+    @pytest.mark.asyncio
+    async def test_html_overflow_continuation_uses_html_mode(self, adapter, monkeypatch):
+        """Split streamed replies must keep HTML tags in HTML mode on each continuation."""
+        from types import SimpleNamespace
+        from plugins.platforms.telegram import adapter as telegram_adapter_module
+
+        sent = {}
+
+        class SendBot:
+            async def send_message(self, **kwargs):
+                sent.update(kwargs)
+                return SimpleNamespace(message_id=789)
+
+        async def passthrough(awaitable, **_kwargs):
+            return await awaitable
+
+        adapter._bot = SendBot()
+        adapter._link_preview_kwargs = dict
+        adapter._notification_kwargs = lambda _metadata: {}
+        adapter._note_outbound_send = lambda *_args, **_kwargs: None
+        monkeypatch.setattr(telegram_adapter_module, "_await_with_thread_deadline", passthrough)
+
+        result = await adapter._send_overflow_continuation(
+            "123", "<b>Bold</b>", None, {}, None, None, finalize=True)
+
+        assert result.message_id == 789
+        assert sent["parse_mode"] == "HTML"
+        assert sent["text"] == "<b>Bold</b>"
+
+    @pytest.mark.asyncio
+    async def test_html_draft_uses_html_mode_and_plain_fallback(self, monkeypatch):
+        """The private-chat draft stream must not turn HTML into escaped MarkdownV2."""
+        from plugins.platforms.telegram import telegram_flood_window
+
+        sent = {}
+
+        class DraftBot:
+            async def send_message_draft(self, **kwargs):
+                sent.update(kwargs)
+                return True
+
+        adapter = TelegramAdapter.__new__(TelegramAdapter)
+        adapter._bot = DraftBot()
+        adapter.MAX_MESSAGE_LENGTH = 4096
+        adapter._rich_messages_enabled = False
+        adapter._rich_drafts_enabled = False
+        adapter._should_attempt_rich_draft = lambda *_args, **_kwargs: False
+        adapter._thread_kwargs_for_draft = lambda *_args, **_kwargs: {}
+        adapter._note_outbound_send = lambda *_args, **_kwargs: None
+        monkeypatch.setattr(telegram_flood_window, "skipped_draft", lambda *_args, **_kwargs: None)
+
+        result = await telegram_flood_window.send_draft(adapter, "123", 7, "<b>Bold</b>", None)
+
+        assert result.success
+        assert sent["parse_mode"] == "HTML"
+        assert sent["text"] == "<b>Bold</b>"
+
     def test_bold_tag_uses_html_parse_mode(self, adapter):
         """A reply containing '<b>' must be sent as HTML, not MarkdownV2."""
         text, mode = adapter.format_for_send("<b>Bold</b>")
