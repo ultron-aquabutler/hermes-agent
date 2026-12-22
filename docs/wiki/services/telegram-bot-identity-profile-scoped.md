@@ -161,7 +161,7 @@ both leaks into a mis-post.
 | File | Role |
 |---|---|
 | `hermes_cli/env_loader.py` | The multiplex guard: keys on the routed **target** home instead of a home override a routed fire never sets. Closes Leak A. |
-| `agent/secret_sources/registry.py` | A **bulk** source may not override a name the profile's own `.env` defines. Placeholder values (`__SOURCE_MANAGED__`) stay source-managed. Closes Leak B. |
+| `agent/secret_sources/registry.py` | A **bulk** source may not override a name the profile's own `.env` defines. Placeholder values (`__SOURCE_MANAGED__`) stay source-managed. Closes Leak B. Reports one line per source, and only for a credential where the two sides actually disagree. |
 | `gateway/config.py` | `_reassert_profile_scoped_tokens()` — re-asserts the profile's own `.env` token for the platform-identity credentials after the ambient env overrides. |
 | `tools/telegram_identity.py` | **New.** Resolves the bot token for the **calling** profile; refuses to borrow another profile's bot; records which bot posted. |
 | `plugins/platforms/telegram/standalone.py` | The one-shot send path: resolve the token before anything is sent; log the bot id on every send. |
@@ -255,6 +255,56 @@ copying a sibling's token in.
 That is the Leak B fix working, not an error. The bulk source offered a value for a
 credential the profile's own `.env` already defines; the profile's value won. The
 message names the credential, never its value.
+
+**One line per source, and only for a real divergence.** The guard reports a
+credential only when the bulk source offered a **different** value than the
+profile's `.env` holds — a divergence an operator may need to act on. When both
+sides already agree the guard changed nothing, so it stays silent; a cluster-wide
+helper overlapping a profile's whole `.env` used to print one near-identical
+sentence per name (eight for a fleet profile), which trains operators to ignore
+the line that matters. When something *is* contested, every contested credential
+is named in a single sentence.
+
+**A fleet-wide credential belongs to the vault, not to the profile's `.env`.**
+The guard protects a *per-profile* credential (a bot token that differs between
+profiles) from being aliased into another profile's runtime. It cannot protect a
+credential that is identical everywhere — there is nothing to alias. A `.env` that
+holds a *stale copy* of such a credential is what blocks the rotation from
+reaching the profile.
+
+Two ways to give the vault ownership of a name:
+
+- **Do not put the value in the profile `.env` at all.** The vault is then the
+  only source and its value always wins. The cost is that a vault outage leaves
+  no fallback literal for that credential.
+- **Write a `__<SOURCE>_MANAGED__` placeholder** in the profile `.env` instead of
+  the value. A placeholder is explicitly *not* profile-owned, so the source owns
+  the name and a rotation reaches the profile — while the `.env` still records
+  that the profile expects that credential. The source then **overwrites the
+  placeholder** with the real value at load time, so nothing sensitive is left on
+  disk.
+
+The placeholder form is the one to prefer: it keeps the `.env` self-describing
+(which credentials this profile expects) without keeping the secret itself
+local.
+
+**Verified on the live fleet** (2026-12-22, profile `friday`): with
+`OBSIDIAN_API_KEY`, `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALLOWED_USERS` written
+as placeholders and no value stored locally, the loader resolved every one from
+the vault — `TELEGRAM_BOT_TOKEN` from the per-profile path `/telegram/<profile>`,
+which names the owner, so no local copy is needed to prove ownership. The
+resolved values were byte-identical to that profile's own previous literals.
+
+A profile whose credential has **no** per-profile vault path resolves to the
+placeholder and stays unresolved rather than borrowing another profile's value —
+the shared path is only emitted when it is byte-identical to the profile's own
+`.env` literal, so with no literal there is nothing to prove ownership with and
+the credential is simply absent. That is the fail-closed direction: no
+cross-profile leak, and the missing credential is visible instead of silently
+being someone else's.
+
+Per-profile credentials stay in the profile `.env`: the profile's own value is
+the authority for them, and the bulk source must not be able to replace it.
 
 ## Dependencies
 

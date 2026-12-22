@@ -18,7 +18,7 @@ import os
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, MutableMapping, Optional
+from typing import Dict, List, Mapping, MutableMapping, Optional
 
 from agent.provider_registry import ProviderRegistry, exact_key
 from agent.secret_sources.base import (
@@ -310,7 +310,7 @@ class _Applier:
 
     def __init__(self, env: MutableMapping[str, str], report: ApplyReport,
                  protected: dict[str, str], preserve: frozenset,
-                 profile_owned: frozenset = frozenset()) -> None:
+                 profile_owned: Mapping[str, str] | None = None) -> None:
         self.env, self.report, self.protected, self.preserve = env, report, protected, preserve
         self.claimed: dict[str, str] = {}  # var → source name that won it
         # Names the HOME'S OWN .env defines. A BULK source (secrets.command helper) returns ONE
@@ -321,7 +321,7 @@ class _Applier:
         # default profile then posted to Telegram as the wrong bot (t_43eff563).
         # The .env is authoritative for any key it defines — the same rule
         # ``agent.secret_scope.build_profile_secret_scope`` already applies to the per-profile scope.
-        self.profile_owned = profile_owned
+        self.profile_owned = profile_owned or {}
 
     def apply_source(self, source: SecretSource, cfg: dict, result: FetchResult,
                      profile: str, supplied_directly: set) -> None:
@@ -335,15 +335,18 @@ class _Applier:
             override = False
         # A bulk source may not override a name the home's own .env defines (see _Applier.profile_owned).
         bulk_cannot_override = source.shape == "bulk"
+        # Names the bulk source offered a DIFFERENT value for. The guard refused those, so the
+        # profile's own .env value stayed — a divergence an operator may need to act on. A name
+        # where both sides agree is a no-op: the guard changed nothing, so it is not reported.
+        contested: list[str] = []
 
         for var, value in result.secrets.items():
             if not isinstance(var, str) or not isinstance(value, str):
                 continue
             if bulk_cannot_override and var in self.profile_owned and not self._claimed_by_other_source(var):
                 sr.skipped_existing.append(var)
-                sr.result.warnings.append(
-                    f"{var}: kept the profile's own .env value — a bulk secret source returns one "
-                    f"value per process, so it cannot own a per-profile credential")
+                if value != self.profile_owned[var]:
+                    contested.append(var)
                 continue
             if not self._try_apply(sr, source, override, var, value) or not profile:
                 continue
@@ -351,6 +354,13 @@ class _Applier:
             if (alias and alias not in supplied_directly and alias not in self.claimed
                     and self._try_apply(sr, source, override, alias, value)):
                 result.warnings.append(f"applied profile-scoped {var} as {alias} (active profile {profile!r})")
+        if contested:
+            # ONE line per source, not one per name: a bulk helper that overlaps a profile's
+            # whole .env would otherwise print a screenful of identical sentences.
+            sr.result.warnings.append(
+                f"kept the profile's own .env value for {len(contested)} name(s) the bulk source "
+                f"offered a different value for ({', '.join(sorted(contested))}) — a bulk secret "
+                f"source returns one value per process, so it cannot own a per-profile credential")
 
     def _claimed_by_other_source(self, var: str) -> bool:
         """True when a MAPPED source already supplied this name in this pass."""
@@ -439,7 +449,7 @@ def apply_all(secrets_cfg: dict, home_path: Path,
     return report
 
 
-def _profile_owned_names(home_path: Path) -> frozenset:
+def _profile_owned_names(home_path: Path) -> Mapping[str, str]:
     """Names the home's OWN ``.env`` defines as REAL values — the ones a bulk source may not override.
 
     A bulk source (``secrets.command``) emits ONE canonical value per process, so its value
@@ -451,17 +461,21 @@ def _profile_owned_names(home_path: Path) -> frozenset:
 
     A PLACEHOLDER value (``__<SOURCE>_MANAGED__``) is excluded: it means "this credential is
     source-managed", and the source is authoritative for it (the #74265 flow — the source resolves
-    the placeholder, and a later dotenv reload must not write the placeholder back).
+    the placeholder, and a later dotenv reload must not write the placeholder back). A name
+    holding a placeholder is therefore NOT profile-owned, and the source may own it.
 
-    Fail-open: an unreadable ``.env`` yields an empty set (the source's normal precedence applies).
+    Returns the name→value map so the caller can tell a REAL divergence (the source offered a
+    DIFFERENT value) from a no-op (both sides already agree) — only the former is worth a report.
+
+    Fail-open: an unreadable ``.env`` yields an empty map (the source's normal precedence applies).
     """
     try:
         from agent.secret_scope import load_env_file
 
         defined = load_env_file(Path(home_path) / ".env")
     except Exception:  # an unreadable .env must not block secret resolution
-        return frozenset()
-    return frozenset(
-        name for name, value in defined.items()
+        return {}
+    return {
+        name: value for name, value in defined.items()
         if value and not (value.strip().startswith("__") and value.strip().endswith("__"))
-    )
+    }
