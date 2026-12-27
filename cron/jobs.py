@@ -1547,6 +1547,44 @@ def _merge_unexpected_disk_jobs(
     return jobs + recovered
 
 
+def _refuse_enabled_job_drops(
+    jobs: list[dict[str, Any]], *, removed_ids: Optional[Collection[str]] = None
+) -> None:
+    """Fail closed when a non-replace save would drop enabled on-disk jobs unexpectedly.
+
+    ``removed_ids`` are explicit deletions requested by the caller; every other enabled on-disk id
+    must remain in the payload. This blocks stale/stats-only writers from shrinking the live set.
+    """
+    disk_jobs = _peek_jobs_unlocked()
+    if disk_jobs is None:
+        raise RuntimeError(
+            f"Cron database corrupted; refusing to overwrite {_current_cron_store().jobs_file}"
+        )
+    payload_ids = {
+        str(job.get("id"))
+        for job in jobs
+        if isinstance(job, dict) and job.get("id")
+    }
+    removed = {str(i) for i in (removed_ids or ()) if i}
+    dropped_enabled: list[str] = []
+    for disk_job in disk_jobs:
+        if not isinstance(disk_job, dict) or not disk_job.get("id"):
+            continue
+        disk_id = str(disk_job.get("id"))
+        if disk_id in payload_ids or disk_id in removed:
+            continue
+        if bool(disk_job.get("enabled", True)):
+            dropped_enabled.append(disk_id)
+    if dropped_enabled:
+        shown = ", ".join(dropped_enabled[:12])
+        if len(dropped_enabled) > 12:
+            shown += f", +{len(dropped_enabled) - 12} more"
+        raise RuntimeError(
+            "Refusing to save cron jobs: payload would drop enabled on-disk job id(s): "
+            f"{shown}"
+        )
+
+
 def _unlink_quiet(path: Optional[str]) -> None:
     if path is not None:
         with contextlib.suppress(OSError):
@@ -1594,6 +1632,7 @@ def _save_jobs_unlocked(
         for attempt in range(_SAVE_JOBS_MERGE_ATTEMPTS + 1):
             if not replace:
                 jobs = _merge_unexpected_disk_jobs(jobs, removed_ids=removed_ids)
+                _refuse_enabled_job_drops(jobs, removed_ids=removed_ids)
             tmp_path = _stage_jobs_payload(jobs_file, jobs)
             # Verify-after-stage: a sibling landing during serialization forces another merge round.
             if (

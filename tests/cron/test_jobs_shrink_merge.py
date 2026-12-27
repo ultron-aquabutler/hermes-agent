@@ -169,6 +169,37 @@ def test_merge_does_not_mutate_caller_list(hermes_env):
     assert my_payload == [], "caller's list was mutated in place by the merge"
 
 
+def test_save_refuses_drop_of_enabled_disk_job_when_payload_is_stale(hermes_env, monkeypatch):
+    """Even if merge regresses, saving a stale payload must not drop enabled disk jobs."""
+    from cron import jobs
+    from cron.jobs import create_job, load_jobs, save_jobs
+
+    seed = create_job(
+        prompt="hello",
+        schedule="every 5m",
+        name="seed",
+        deliver="local",
+    )
+    watchdog = create_job(
+        prompt=None,
+        schedule="every 2m",
+        script="watch.sh",
+        no_agent=True,
+        deliver="local",
+        name="watchdog",
+        repeat=0,
+    )
+
+    stale_payload = [dict(seed)]  # missing the concurrent enabled watchdog
+    monkeypatch.setattr(jobs, "_merge_unexpected_disk_jobs", lambda current, **_: current)
+
+    with pytest.raises(RuntimeError, match=r"drop enabled on-disk job id\(s\)"):
+        save_jobs(stale_payload)
+
+    ids = {j["id"] for j in load_jobs()}
+    assert ids == {seed["id"], watchdog["id"]}
+
+
 def test_save_over_corrupt_store_fails_closed(hermes_env):
     """A merging save over an unreadable jobs.json must refuse (the jobs in it
     are unknown, so overwriting would drop them) and leave the bytes intact;

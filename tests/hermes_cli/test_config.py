@@ -441,6 +441,27 @@ class TestSaveAndLoadRoundtrip:
 
         assert yaml.safe_load(config_path.read_text(encoding="utf-8")) == replacement
 
+    def test_atomic_config_replace_refuses_config_version_downgrade(self, tmp_path):
+        """A stale in-memory snapshot must not overwrite a newer on-disk config version."""
+        from hermes_cli.config import atomic_config_replace
+
+        config_path = tmp_path / "config.yaml"
+        on_disk = {
+            "_config_version": 53,
+            "model": {"default": "deepseek"},
+            "compression": {"threshold_tokens": 120000},
+        }
+        config_path.write_text(yaml.safe_dump(on_disk), encoding="utf-8")
+
+        stale = {
+            "_config_version": 49,
+            "model": {"default": "minimax"},
+        }
+        with pytest.raises(RuntimeError, match="downgrade _config_version"):
+            atomic_config_replace(config_path, stale)
+
+        assert yaml.safe_load(config_path.read_text(encoding="utf-8")) == on_disk
+
 
 class TestLoadEnvInlineComments:
     def test_unquoted_hash_is_a_comment_quoted_hash_is_data(self, tmp_path):
