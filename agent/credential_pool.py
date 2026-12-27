@@ -2760,6 +2760,64 @@ def _seed_from_singletons(provider: str, entries: list[PooledCredential]) -> tup
     return seed.result
 
 
+def _ensure_secret_source_hydrated() -> None:
+    """Populate the external secret source cache for this profile.
+
+    ``get_secret_source_values()`` is a cache READ — it returns the hydrated
+    snapshot the profile's ``secrets.command`` helper produced, and is EMPTY
+    until ``hydrate_profile_secret_sources()`` has run for this home. The
+    credential read path can be the FIRST thing to ask for a key (a cold
+    process, an auxiliary task, a plugin's ``check_fn``), so it must trigger
+    the hydration itself rather than assume some earlier turn did it.
+
+    Without this, the pool seeded an ``env:<KEY>`` row with an EMPTY token
+    and the provider reported "no available entries (all exhausted or empty)"
+    even though the vault held a working key.
+    """
+    try:
+        from hermes_cli.env_loader import hydrate_profile_secret_sources
+        from hermes_cli.config import get_hermes_home
+        home = get_hermes_home()
+    except Exception:
+        return
+    try:
+        hydrate_profile_secret_sources(home)
+    except Exception:
+        # A broken secret source must not take the pool down; the credential
+        # simply stays unavailable, exactly as before this fix.
+        return
+
+
+def _external_secret_source_value(key: str) -> str:
+    """The value an external secret source supplied for *key*, for this profile.
+
+    ``load_env()`` covers only the ``.env`` literal layer and the scope lookup
+    covers only a BOUND scope, so a credential served by a secret source is
+    invisible to both — the pool then seeds an ``env:<KEY>`` row with an EMPTY
+    token and the provider reports "no available entries" even though the
+    vault holds a working key.
+    """
+    try:
+        from hermes_cli.env_loader import get_secret_source_values
+        from hermes_cli.config import get_hermes_home
+        values = get_secret_source_values(get_hermes_home())
+    except Exception:
+        return ""
+    value = (values.get(key, "") or "").strip()
+    if value:
+        return value
+    # The cache is empty until the profile's source has been hydrated. Hydrate
+    # once and re-read; a source that supplies nothing stays empty.
+    _ensure_secret_source_hydrated()
+    try:
+        from hermes_cli.env_loader import get_secret_source_values
+        from hermes_cli.config import get_hermes_home
+        values = get_secret_source_values(get_hermes_home())
+    except Exception:
+        return ""
+    return (values.get(key, "") or "").strip()
+
+
 def get_env_prefer_dotenv(key: str) -> str:
     """Resolve a credential env var, preferring ~/.hermes/.env over os.environ.
 
@@ -2769,13 +2827,21 @@ def get_env_prefer_dotenv(key: str) -> str:
     An unresolved ``op://`` reference in .env yields to the already-resolved
     value from the active secret scope (set by apply_onepassword_secrets());
     otherwise every provider auth attempt would receive a URL instead of a key.
+
+    Resolution order: ``.env`` literal -> bound secret scope -> external
+    secret source (the hydrated ``secrets.command`` snapshot) -> os.environ.
+    The external secret source sits below the scope because a scope is the
+    per-turn authority once one is installed; it is consulted on its own when
+    no scope is bound, which is the pool-seeding path at cold start.
     """
     env_file = load_env()
     raw = env_file.get(key, "").strip()
     scoped_value = (_get_secret(key, "") or "").strip()
     if raw.startswith("op://") and scoped_value:
         return scoped_value
-    return raw or scoped_value
+    if raw or scoped_value:
+        return raw or scoped_value
+    return _external_secret_source_value(key)
 
 
 # Providers already warned about env-key -> pool ingestion, once per process
@@ -2863,6 +2929,10 @@ def _seed_from_env(provider: str, entries: list[PooledCredential]) -> tuple[bool
     # generic loop would re-read the same env var and overwrite it with the RAW token.
     if _profile_seeds_pool(provider):
         return seed.result
+
+    # The env vars this provider consumes may be served by an external secret
+    # source, so the source must be hydrated before the values are read.
+    _ensure_secret_source_hydrated()
 
     if provider == "openrouter":
         for env_var in _env_key_var_candidates(["OPENROUTER_API_KEY"], entries):
