@@ -1927,17 +1927,52 @@ def _omitted_config_paths(
     return omitted
 
 
+def _coerce_config_version(value: Any) -> Optional[int]:
+    """Return ``_config_version`` as int when safely coercible, else ``None``."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            return int(raw)
+        except ValueError:
+            return None
+    return None
+
+
+def _refuse_config_version_downgrade(
+    config_path: Path, existing: dict[str, Any], proposed: dict[str, Any]
+) -> None:
+    """Fail closed when a write would lower ``_config_version`` versus the on-disk mapping."""
+    on_disk = _coerce_config_version(existing.get("_config_version"))
+    incoming = _coerce_config_version(proposed.get("_config_version"))
+    if on_disk is None or incoming is None or incoming >= on_disk:
+        return
+    exc = ValueError(f"_config_version downgrade {incoming} < {on_disk}")
+    raise _refuse_overwrite(
+        config_path,
+        "would downgrade _config_version from newer on-disk state",
+        exc,
+        "Reload the latest config and re-apply your changes; stale in-memory snapshots are refused.",
+    ) from exc
+
+
 def _write_config_state(
     config_path: Path, data: dict[str, Any], *, allow_omissions: bool,
     extra_content_on_create: Optional[str] = None,
 ) -> None:
     """Shared comment-preserving config writer; omission policy is selected by the public wrapper."""
     _refuse_failed_read(config_path, data)
+    # A guard read, not the caller's read: *data* came from the caller's own earlier read, so a
+    # Remote Config save must still be diffed against THAT read, not a poll that landed since.
+    from hermes_cli.config_backend import keeping_read_base
+    existing = keeping_read_base(lambda: require_readable_config_before_write(config_path))
+    _refuse_config_version_downgrade(config_path, existing, data)
     if not allow_omissions:
-        # A guard read, not the caller's read: *data* came from the caller's own earlier read, so a
-        # Remote Config save must still be diffed against THAT read, not a poll that landed since.
-        from hermes_cli.config_backend import keeping_read_base
-        existing = keeping_read_base(lambda: require_readable_config_before_write(config_path))
         omitted = _omitted_config_paths(existing, data)
         if omitted:
             shown = ", ".join(omitted[:12])

@@ -436,6 +436,37 @@ and the transcript keeps growing. The right response is to let the pause expire
 rotate the session. The detector is a brake on *compaction churn*, not a
 substitute for session rotation.
 
+## Stale writer downgrade guards (2026-12-27)
+
+A second guard set now protects against a long-lived stale writer replaying an
+older in-memory snapshot over newer on-disk state.
+
+- **Config guard** (`hermes_cli/config.py`): `_write_config_state()` now refuses
+  writes where incoming `_config_version` is lower than the current on-disk
+  mapping. This blocks regressions like the observed v49 snapshot replayed over
+  a live v53 file.
+- **Cron guard** (`cron/jobs.py`): `_save_jobs_unlocked()` now refuses non-
+  replace writes that would drop any currently enabled on-disk job id that is
+  neither in the payload nor explicitly listed in `removed_ids`.
+
+### Operation checks
+
+```bash
+cd /home/serveradmin/.hermes/hermes-agent
+grep -n "_refuse_config_version_downgrade" hermes_cli/config.py
+grep -n "_refuse_enabled_job_drops" cron/jobs.py
+```
+
+### Troubleshooting
+
+If you see `RuntimeError: ... downgrade _config_version ...`, the writer is
+stale: reload config from disk and re-apply the edit before saving.
+
+If you see `RuntimeError: Refusing to save cron jobs: payload would drop enabled
+on-disk job id(s) ...`, the caller attempted a shrinking save from stale state.
+Use a fresh `load_jobs()` result and only include explicit removals in
+`removed_ids`.
+
 ## Dependencies
 
 | Component | Role |
